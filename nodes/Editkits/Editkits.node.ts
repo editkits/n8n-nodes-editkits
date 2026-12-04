@@ -267,6 +267,27 @@ export class Editkits implements INodeType {
 				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
 				description: 'Optional label shown in the EditKits dashboard for this job',
 			},
+			{
+				displayName: 'Pipeline Mode',
+				name: 'pipelineMode',
+				type: 'options',
+				noDataExpression: true,
+				options: [
+					{
+						name: 'Single Tool',
+						value: 'single',
+						description: 'Run one tool on the file',
+					},
+					{
+						name: 'Multiple Tools (Pipeline)',
+						value: 'multiple',
+						description: 'Chain several tools in one job, each step feeding the next',
+					},
+				],
+				default: 'single',
+				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
+				description: 'Whether to run a single tool or chain multiple tools in one job',
+			},
 			// ---- tool: VIDEO_CAPTION ----
 			{
 				displayName: 'Autogenerate Captions',
@@ -703,6 +724,62 @@ export class Editkits implements INodeType {
 				description:
 					'Extra tool parameters as JSON, merged over the fields above. Use this for tools without dedicated fields (for example {"input": "..."} overrides are allowed).',
 			},
+			{
+				displayName:
+					'The fields above configure the first step. Add the remaining steps below. Each step input is chained automatically from the previous step.',
+				name: 'pipelineNotice',
+				type: 'notice',
+				default: '',
+				displayOptions: {
+					show: { resource: ['job'], operation: ['create'], pipelineMode: ['multiple'] },
+				},
+			},
+			{
+				displayName: 'Additional Steps',
+				name: 'steps',
+				type: 'fixedCollection',
+				typeOptions: { multipleValues: true },
+				placeholder: 'Add Step',
+				default: {},
+				displayOptions: {
+					show: { resource: ['job'], operation: ['create'], pipelineMode: ['multiple'] },
+				},
+				description: 'Steps that run after the first one, in order',
+				options: [
+					{
+						name: 'step',
+						displayName: 'Step',
+						values: [
+							{
+								displayName: 'Tool',
+								name: 'tool',
+								type: 'options',
+								noDataExpression: true,
+								required: true,
+								options: TOOLS,
+								default: 'VIDEO_COMPRESS',
+								description: 'The EditKits tool to run in this step',
+							},
+							{
+								displayName: 'Input (File ID or Step Index)',
+								name: 'inputOverride',
+								type: 'string',
+								default: '',
+								placeholder: 'Leave empty to use the previous step output',
+								description:
+									'Optional. Leave empty to chain from the previous step. Use a file ID, or a 0-based step index, to take input from somewhere else.',
+							},
+							{
+								displayName: 'Parameters (JSON)',
+								name: 'parameters',
+								type: 'json',
+								default: '{}',
+								description: 'Tool parameters as JSON, merged over the auto-filled input',
+							},
+						],
+					},
+				],
+			},
 			// ---- job status ----
 			{
 				displayName: 'Job ID',
@@ -1017,8 +1094,101 @@ export class Editkits implements INodeType {
 						Object.assign(toolProperties, parsed as IDataObject);
 					}
 
+					const pipelineMode = this.getNodeParameter(
+						'pipelineMode',
+						itemIndex,
+						'single',
+					) as string;
+					const pipeline: IDataObject[] = [{ tool_id: tool, properties: toolProperties }];
+
+					if (pipelineMode === 'multiple') {
+						const stepsParam = this.getNodeParameter('steps', itemIndex, {}) as {
+							step?: Array<{
+								tool?: string;
+								inputOverride?: string;
+								parameters?: string;
+							}>;
+						};
+						const additionalSteps = stepsParam.step ?? [];
+						if (additionalSteps.length === 0) {
+							throw new NodeOperationError(
+								this.getNode(),
+								'Pipeline mode needs at least one additional step',
+								{
+									itemIndex,
+									description: 'Add a step below, or switch the Pipeline Mode back to Single Tool.',
+								},
+							);
+						}
+
+						let previousIndex = 0;
+						for (const [offset, step] of additionalSteps.entries()) {
+							if (!step.tool) {
+								throw new NodeOperationError(
+									this.getNode(),
+									`Step ${offset + 2} is missing its tool`,
+									{ itemIndex },
+								);
+							}
+							const stepProperties: IDataObject = {};
+							const override = (step.inputOverride ?? '').trim();
+							stepProperties.input =
+								override !== '' ? override : String(previousIndex);
+
+							const rawStepParameters = (step.parameters ?? '').trim();
+							if (rawStepParameters !== '') {
+								let parsedStep: unknown;
+								try {
+									parsedStep = JSON.parse(rawStepParameters);
+								} catch {
+									throw new NodeOperationError(
+										this.getNode(),
+										`Step ${offset + 2} Parameters (JSON) is not valid JSON`,
+										{ itemIndex },
+									);
+								}
+								if (
+									parsedStep === null ||
+									typeof parsedStep !== 'object' ||
+									Array.isArray(parsedStep)
+								) {
+									throw new NodeOperationError(
+										this.getNode(),
+										`Step ${offset + 2} Parameters (JSON) must be a JSON object`,
+										{ itemIndex },
+									);
+								}
+								Object.assign(stepProperties, parsedStep as IDataObject);
+							}
+
+							pipeline.push({ tool_id: step.tool, properties: stepProperties });
+							previousIndex = offset + 1;
+						}
+
+						// Denoise and FPS change only make sense as the only tool in a job.
+						const exclusiveTools = new Set([
+							'VIDEO_DENOISE',
+							'VIDEO_FPS_CHANGE',
+							'AUDIO_DENOISE',
+						]);
+						const exclusive = pipeline
+							.map((pipelineStep) => pipelineStep.tool_id as string)
+							.find((pipelineTool) => exclusiveTools.has(pipelineTool));
+						if (exclusive) {
+							throw new NodeOperationError(
+								this.getNode(),
+								`${exclusive} cannot be combined with other tools`,
+								{
+									itemIndex,
+									description:
+										'Denoise and FPS change must run in their own single-tool job.',
+								},
+							);
+						}
+					}
+
 					const jobPayload: IDataObject = {
-						pipeline: [{ tool_id: tool, properties: toolProperties }],
+						pipeline,
 						output_properties: { output_quality: outputQuality },
 					};
 					if (jobName) {
@@ -1037,7 +1207,12 @@ export class Editkits implements INodeType {
 					}
 
 					returnData.push({
-						json: { job_id: job.job_id, tool, file_id: fileId },
+						json: {
+							job_id: job.job_id,
+							tool,
+							file_id: fileId,
+							steps: pipeline.length,
+						},
 						pairedItem: { item: itemIndex },
 					});
 					continue;
