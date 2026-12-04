@@ -34,30 +34,37 @@ Both values are on your EditKits account page under Account: <https://www.editki
 
 ### File
 
-- **Upload**: takes the binary data of an item (video/image/audio), uploads it via a presigned URL, and returns `file_id`
+- **Upload**: takes the binary data of an item (video/image/audio), uploads it via a presigned URL, waits up to 5 minutes for the file to commit, and returns `file_id`
 - **Get Preview URL**: returns a preview/download `url` for an uploaded or processed file
 
 ### Job
 
 - **Create**: runs one tool on a file and returns `job_id`
 - **Get Status**: returns the current status (`PENDING`, `IN_PROGRESS`, `COMPLETED`, `FAILED`), progress, credits and `output_file_ids`
-- **Wait for Completion**: polls until the job completes (configurable interval + timeout), so you can chain straight into preview/download
+- **Wait for Completion**: polls every 3 seconds for up to 1 hour, waits up to 5 minutes for every output file to commit, and returns `output_urls` (one URL per output file) together with the job status
 
-### Tools with dedicated fields
+### Tools
 
-`VIDEO_CAPTION` (autogenerate or upload captions, 9 presets, 25 fonts, colors, position, width), `TRANSCRIBE` (transcribe/translate, JSON/SRT/VTT), `VIDEO_DENOISE` (low/medium/high), `VIDEO_TRIM`, `VIDEO_COMPRESS`, `VIDEO_RESIZE`, `VIDEO_SPEED`, `VIDEO_FPS_CHANGE`, `VIDEO_CONVERT_TO_GIF`.
+Every tool in the API catalogue has a field editor:
 
-Every other tool from the API's 33-tool catalogue is available in the **Tool** dropdown and configurable through **Parameters (JSON)** (merged over the dedicated fields).
+- **Video**: caption, transcribe, denoise, trim, crop, resize, compress, speed, FPS, reverse, loop, rotate, extract audio, convert to GIF, extract frames, overlay image, overlay video, join, color canvas
+- **Text**: animated text with text layers (31 fonts, 30 entrance and 18 exit animations, position, colors, outline, shadow, background)
+- **Image**: resize, crop, rotate, compress, transparency, overlay, color canvas, remove background, upscale
+- **Audio**: trim, join, compress, denoise
 
-### Chaining multiple tools (pipeline)
+`VIDEO_REVERSE` and `VIDEO_EXTRACT_AUDIO` take no parameters beyond the input file.
 
-One job can run several tools in sequence, exactly like the API's `pipeline` array:
+### Multiple files and chaining tools (pipeline)
 
-1. Set **Pipeline Mode** to **Multiple Tools (Pipeline)**
-2. The tool fields above configure **step 1** (for example: captions)
-3. Under **Additional Steps**, add as many steps as you need, each with its own tool and JSON parameters
+The node has three input connectors, so you can wire up to three **Upload** nodes into one job (for example a video plus an overlay image, or several clips for a join). Extra connectors are optional; with one connection the node behaves as a single-file job.
 
-Inputs chain automatically: step 1 receives the uploaded file, step 2 receives the output of step 1, and so on. To take input from somewhere else, set the step's **Input (File ID or Step Index)**: a file ID, or a 0-based index of an earlier step.
+One job can also run several tools in sequence, exactly like the API's `pipeline` array. Add steps with the **Add Step** button; each step shows the full field editor for its tool (dropdowns, numbers, colors).
+
+Each step's input can be either:
+- a **file**: the incoming item `file_id` (the default for step 0), any file ID, or `input2` / `input3` to use a file from the extra connectors, or
+- the **output of an earlier step**, referenced by its 0-based index (the first step is step 0, the second is step 1, and so on)
+
+Leave a step's **Input** empty to use the incoming file for step 0, or the previous step output for later steps.
 
 `VIDEO_DENOISE`, `VIDEO_FPS_CHANGE` and `AUDIO_DENOISE` must run as single-tool jobs and cannot be part of a pipeline.
 
@@ -67,15 +74,14 @@ Inputs chain automatically: step 1 receives the uploaded file, step 2 receives t
 Webhook / Google Drive trigger
   → EditKits: File → Upload            (returns file_id)
   → EditKits: Job → Create             (VIDEO_CAPTION, your styling)
-  → EditKits: Job → Wait for Completion (returns output_file_ids)
-  → EditKits: File → Get Preview URL   (file_id = last output file)
+  → EditKits: Job → Wait for Completion (returns output_urls, one per output file)
   → Slack / Drive / S3 ...
 ```
 
 ## Notes and limitations
 
-- **Pipeline mode** in this version configures step 1 with the full field UI and the remaining steps with JSON parameters. The EditKits API also supports multi-input tools (for example video plus image overlay); set those extra inputs through a step's JSON parameters.
-- Processing is asynchronous: use **Wait for Completion** (or the separate **Wait** node in n8n) before fetching results.
+- Multi-input tools (for example video plus image overlay, or joining several clips) are configured with their own file fields, using file IDs or the extra input connections.
+- Processing is asynchronous: **Wait for Completion** polls every 3 seconds, waits up to 1 hour for the job, and up to 5 minutes for every output file to commit before returning `output_urls`. These polling and timeout values are fixed.
 - Jobs can take longer than n8n's default execution timeout for large files, so raise the workflow timeout or split upload, processing and fetch into separate workflows for big media.
 - Concurrency and output-quality limits depend on your EditKits plan.
 

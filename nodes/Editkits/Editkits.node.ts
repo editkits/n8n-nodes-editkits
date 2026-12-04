@@ -3,6 +3,7 @@ import type {
 	IExecuteFunctions,
 	IHttpRequestOptions,
 	INodeExecutionData,
+	INodeProperties,
 	INodeType,
 	INodeTypeDescription,
 	JsonObject,
@@ -11,23 +12,10 @@ import { NodeApiError, NodeConnectionTypes, NodeOperationError, sleep } from 'n8
 
 const DEFAULT_BASE_URL = 'https://api.editkits.com';
 
-/**
- * Uploads raw bytes to a presigned storage URL. Deliberately bypasses the
- * authenticated helper: presigned URLs are signed for exactly these bytes and
- * reject any extra headers, including the API credentials.
- */
-async function uploadToPresignedUrl(
-	ctx: IExecuteFunctions,
-	url: string,
-	buffer: Buffer,
-): Promise<void> {
-	await ctx.helpers.httpRequest({
-		method: 'PUT',
-		url,
-		body: buffer,
-		headers: {},
-	});
-}
+// Polling is intentionally fixed. Users cannot tune these values.
+const POLL_INTERVAL_MS = 3000;
+const JOB_MAX_WAIT_MS = 60 * 60 * 1000;
+const FILE_COMMIT_MAX_WAIT_SECONDS = 5 * 60;
 
 const CAPTION_PRESETS = [
 	{ name: 'Slide Pill Highlight', value: 'SLIDE_PILL_HIGHLIGHT' },
@@ -114,19 +102,963 @@ const QUALITY_OPTIONS = [
 
 const CREDENTIALS = [{ name: 'editkitsApi', required: true }];
 
+const EXCLUSIVE_TOOLS = new Set(['VIDEO_DENOISE', 'VIDEO_FPS_CHANGE', 'AUDIO_DENOISE']);
+
+const MIME_EXTENSIONS: Record<string, string> = {
+	'video/mp4': 'mp4',
+	'video/quicktime': 'mov',
+	'video/webm': 'webm',
+	'video/x-matroska': 'mkv',
+	'video/x-msvideo': 'avi',
+	'video/x-ms-wmv': 'wmv',
+	'video/3gpp': '3gp',
+	'video/mpeg': 'mpg',
+	'video/mp2t': 'ts',
+	'image/jpeg': 'jpg',
+	'image/png': 'png',
+	'image/gif': 'gif',
+	'image/webp': 'webp',
+	'image/bmp': 'bmp',
+	'image/tiff': 'tiff',
+	'image/svg+xml': 'svg',
+	'image/heic': 'heic',
+	'image/heif': 'heif',
+	'image/avif': 'avif',
+	'audio/mpeg': 'mp3',
+	'audio/wav': 'wav',
+	'audio/x-wav': 'wav',
+	'audio/ogg': 'ogg',
+	'audio/aac': 'aac',
+	'audio/mp4': 'm4a',
+	'audio/flac': 'flac',
+	'audio/x-flac': 'flac',
+	'audio/opus': 'opus',
+	'application/json': 'json',
+	'text/vtt': 'vtt',
+	'application/x-subrip': 'srt',
+};
+
+/** Detects the file extension from the leading bytes of the upload. */
+export function sniffExtension(buffer: Buffer): string | null {
+	const ascii = (start: number, end: number) => buffer.subarray(start, end).toString('latin1');
+
+	if (buffer.length >= 12 && ascii(4, 8) === 'ftyp') return 'mp4';
+	if (
+		buffer.length >= 4 &&
+		buffer[0] === 0x1a &&
+		buffer[1] === 0x45 &&
+		buffer[2] === 0xdf &&
+		buffer[3] === 0xa3
+	) {
+		return 'webm';
+	}
+	if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'jpg';
+	if (
+		buffer.length >= 8 &&
+		buffer
+			.subarray(0, 8)
+			.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+	) {
+		return 'png';
+	}
+	if (buffer.length >= 4 && ascii(0, 4) === 'GIF8') return 'gif';
+	if (buffer.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE') return 'wav';
+	if (buffer.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'webp';
+	if (buffer.length >= 4 && ascii(0, 4) === 'OggS') return 'ogg';
+	if (buffer.length >= 4 && ascii(0, 4) === 'fLaC') return 'flac';
+	if (buffer.length >= 3 && ascii(0, 3) === 'ID3') return 'mp3';
+	if (buffer.length >= 2 && buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0) return 'mp3';
+
+	const head = buffer
+		.subarray(0, 128)
+		.toString('utf8')
+		.replace(/^\uFEFF/, '')
+		.trimStart();
+	if (head.startsWith('WEBVTT')) return 'vtt';
+	if (/^\d+\r?\n\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(head)) return 'srt';
+	if (head.startsWith('{') || head.startsWith('[')) return 'json';
+	return null;
+}
+
+/** Keeps only the base name, with safe characters. */
+export function sanitizeFileName(name: string): string {
+	const base = name.split(/[\\/]/).pop() ?? '';
+	return base
+		.replace(/[^A-Za-z0-9._ -]+/g, '_')
+		.trim()
+		.slice(0, 120);
+}
+
+/** Replaces (or adds) the extension of a sanitized file name. */
+export function withExtension(name: string, extension: string): string {
+	const base = sanitizeFileName(name).replace(/\.[^.]*$/, '');
+	return `${base || 'upload'}.${extension}`;
+}
+
+/**
+ * Polls the file status endpoint until the upload is committed, rejected or
+ * the wait expires. Extracted so the state machine can be unit-tested with a
+ * fake status fetcher.
+ */
+export async function pollFileStatus(
+	fetchStatus: () => Promise<IDataObject>,
+	options: {
+		maxWaitSeconds: number;
+		sleepFn?: (ms: number) => Promise<unknown>;
+		now?: () => number;
+	},
+): Promise<IDataObject> {
+	const sleepFn = options.sleepFn ?? sleep;
+	const now = options.now ?? Date.now;
+	const deadline = now() + options.maxWaitSeconds * 1000;
+
+	for (;;) {
+		const status = await fetchStatus();
+		const code = String(status.status ?? '').toUpperCase();
+
+		if (code === 'COMMITTED') return status;
+
+		if (code === 'ERROR') {
+			throw Object.assign(new Error('EditKits could not analyse the file'), {
+				fileStatus: code,
+			});
+		}
+
+		if (code === 'EXPIRED' || code === 'USER_DELETED' || code === 'USER_DELETE_COMMITTED') {
+			throw Object.assign(new Error(`The file is no longer available (status ${code})`), {
+				fileStatus: code,
+			});
+		}
+
+		if (now() >= deadline) {
+			throw Object.assign(
+				new Error(`The file was not committed within ${options.maxWaitSeconds} seconds`),
+				{ fileStatus: code || 'UNKNOWN' },
+			);
+		}
+
+		await sleepFn(POLL_INTERVAL_MS);
+	}
+}
+
+/**
+ * Uploads raw bytes to a presigned storage URL. Deliberately bypasses the
+ * authenticated helper: presigned URLs are signed for exactly these bytes and
+ * reject any extra headers, including the API credentials.
+ */
+async function uploadToPresignedUrl(
+	ctx: IExecuteFunctions,
+	url: string,
+	buffer: Buffer,
+): Promise<void> {
+	await ctx.helpers.httpRequest({
+		method: 'PUT',
+		url,
+		body: buffer,
+		headers: {},
+	});
+}
+
+interface ToolValueSpec {
+	/** Parameter name used inside the step. */
+	name: string;
+	label: string;
+	type: 'options' | 'string' | 'number' | 'boolean' | 'color' | 'json';
+	/** API property name; defaults to `name`. */
+	apiName?: string;
+	default?: string | number | boolean;
+	options?: Array<{ name: string; value: string }>;
+	typeOptions?: Record<string, unknown>;
+	description?: string;
+	placeholder?: string;
+	/** Skip the field when the value is an empty string. */
+	omitIfEmpty?: boolean;
+}
+
+interface ToolFieldSpec extends ToolValueSpec {
+	/** Only send this field when the referenced step fields match. */
+	conditions?: Array<{ field: string; values: Array<string | number | boolean> }>;
+}
+
+interface ToolCollectionSpec {
+	kind: 'collection';
+	name: string;
+	label: string;
+	/** API property name; defaults to `name`. */
+	apiName?: string;
+	/** Key used for the collection items. */
+	itemKey: string;
+	itemLabel: string;
+	placeholder?: string;
+	description?: string;
+	/** Map a single item value to an array of strings instead of objects. */
+	arrayOfPrimitives?: boolean;
+	values: ToolValueSpec[];
+}
+
+type ToolSpec = ToolFieldSpec | ToolCollectionSpec;
+
+function enumOptions(values: string[]): Array<{ name: string; value: string }> {
+	return values.map((value) => ({
+		name: value
+			.toLowerCase()
+			.split('_')
+			.map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+			.join(' '),
+		value,
+	}));
+}
+
+const ANIMATED_FONTS = enumOptions([
+	'MONTSERRAT', 'POPPINS', 'RUBIK', 'OSWALD',
+	'BEBAS_NEUE', 'ANTON', 'ARCHIVO_BLACK', 'ALFA_SLAB_ONE', 'LILITA_ONE', 'RIGHTEOUS',
+	'BANGERS', 'PERMANENT_MARKER', 'CAVEAT', 'PACIFICO',
+	'PLAYFAIR_DISPLAY',
+	'ROBOTO', 'INTER', 'LATO', 'OPEN_SANS', 'NUNITO', 'QUICKSAND', 'RALEWAY',
+	'SPACE_GROTESK', 'LOBSTER', 'CINZEL',
+	'DANCING_SCRIPT', 'KALAM', 'SATISFY', 'INDIE_FLOWER', 'SHADOWS_INTO_LIGHT', 'SACRAMENTO',
+]);
+
+const ANIMATED_ENTRANCES = enumOptions([
+	'FADE_IN', 'FADE_IN_DOWN', 'FADE_IN_LEFT', 'FADE_IN_RIGHT', 'FADE_IN_UP',
+	'ZOOM_IN', 'BOUNCE_IN', 'FLIP_IN_X', 'FLIP_IN_Y', 'ROTATE_IN', 'JACK_IN_THE_BOX',
+	'ROLL_IN', 'LIGHT_SPEED_IN_RIGHT', 'ATTN_BOUNCE', 'ATTN_FLASH', 'ATTN_PULSE',
+	'ATTN_RUBBER_BAND', 'ATTN_SHAKE_X', 'ATTN_SWING', 'ATTN_TADA', 'ATTN_FLIP',
+	'ANIM_SWIRL_IN_FWD', 'ANIM_TRACKING_IN_EXPAND', 'ANIM_TRACKING_IN_CONTRACT',
+	'ANIM_TEXT_POP_UP_TOP', 'CHAR_FADE', 'CHAR_POP', 'CHAR_RISE', 'CHAR_TYPE', 'NONE',
+]);
+
+const ANIMATED_EXITS = enumOptions([
+	'FADE_OUT', 'FADE_OUT_DOWN', 'FADE_OUT_LEFT', 'FADE_OUT_RIGHT', 'FADE_OUT_UP',
+	'ZOOM_OUT', 'BOUNCE_OUT', 'FLIP_OUT_X', 'FLIP_OUT_Y', 'ROTATE_OUT', 'HINGE',
+	'ROLL_OUT', 'LIGHT_SPEED_OUT_RIGHT', 'ANIM_SWIRL_OUT_FWD',
+	'ANIM_TRACKING_OUT_EXPAND', 'ANIM_TRACKING_OUT_CONTRACT', 'CHAR_FADE_OUT',
+	'CHAR_POP_OUT',
+]);
+
+const ANIMATION_SPEEDS = enumOptions(['VERY_SLOW', 'SLOW', 'DEFAULT', 'FAST', 'VERY_FAST']);
+
+export const TOOL_FIELD_SPECS: Record<string, ToolSpec[]> = {
+	VIDEO_CAPTION: [
+		{
+			name: 'autogenerate',
+			label: 'Autogenerate Captions',
+			type: 'boolean',
+			default: true,
+			description:
+				'Whether to generate captions from the audio with speech-to-text. Turn off to use your own captions file.',
+		},
+		{
+			name: 'captionTask',
+			label: 'Task',
+			type: 'options',
+			apiName: 'task',
+			options: [
+				{ name: 'Transcribe (Original Language)', value: 'transcribe' },
+				{ name: 'Translate (English Captions)', value: 'translate' },
+			],
+			default: 'transcribe',
+			conditions: [{ field: 'autogenerate', values: [true] }],
+			description:
+				'Whether the generated captions keep the original language or are translated to English',
+		},
+		{
+			name: 'captionsFileId',
+			label: 'Captions File ID',
+			type: 'string',
+			apiName: 'captions_file',
+			default: '',
+			conditions: [{ field: 'autogenerate', values: [false] }],
+			description:
+				'ID of an uploaded captions file (word-level JSON, or cue-level VTT/SRT) to burn in instead of transcribing',
+		},
+		{
+			name: 'preset',
+			label: 'Preset',
+			type: 'options',
+			options: CAPTION_PRESETS,
+			default: 'FOCUS_POP_HIGHLIGHT',
+			description: 'Caption animation preset',
+		},
+		{
+			name: 'fontFamily',
+			label: 'Font',
+			type: 'options',
+			apiName: 'font_family',
+			options: CAPTION_FONTS,
+			default: 'BEBAS_NEUE',
+			description: 'Bundled caption font family',
+		},
+		{
+			name: 'fontSizePercent',
+			label: 'Font Size (%)',
+			type: 'number',
+			apiName: 'font_size_percent',
+			typeOptions: { minValue: 1, maxValue: 15 },
+			default: 10,
+			description: 'Caption font size as a percentage of the video height (1 to 15)',
+		},
+		{
+			name: 'captionWidth',
+			label: 'Caption Width',
+			type: 'options',
+			apiName: 'width',
+			options: [
+				{ name: 'Narrow (30%)', value: 'NARROW' },
+				{ name: 'Normal (60%)', value: 'NORMAL' },
+				{ name: 'Wide (90%)', value: 'WIDE' },
+			],
+			default: 'NORMAL',
+			description: 'Maximum caption width as a percentage of the video width',
+		},
+		{
+			name: 'captionPosition',
+			label: 'Vertical Position (%)',
+			type: 'number',
+			apiName: 'position',
+			typeOptions: { minValue: 0, maxValue: 100 },
+			default: 90,
+			description: 'Vertical position from the top of the video (0 = top, 100 = bottom)',
+		},
+		{
+			name: 'textColor',
+			label: 'Text Color',
+			type: 'color',
+			apiName: 'text_color',
+			default: '#FFFFFF',
+			description: 'Caption text color (hex)',
+		},
+		{
+			name: 'outlineEnabled',
+			label: 'Outline',
+			type: 'boolean',
+			apiName: 'outline_enabled',
+			default: true,
+			description: 'Whether to draw an outline around the letters for readability',
+		},
+		{
+			name: 'outlineColor',
+			label: 'Outline Color',
+			type: 'color',
+			apiName: 'outline_color',
+			default: '#000000',
+			conditions: [{ field: 'outlineEnabled', values: [true] }],
+			description: 'Caption outline color (hex)',
+		},
+		{
+			name: 'outlineWidth',
+			label: 'Outline Width',
+			type: 'number',
+			apiName: 'outline_width',
+			typeOptions: { minValue: 0, maxValue: 25 },
+			default: 11,
+			conditions: [{ field: 'outlineEnabled', values: [true] }],
+			description: 'Outline width as a percentage of the font size',
+		},
+		{
+			name: 'shadowColor',
+			label: 'Shadow Color',
+			type: 'string',
+			apiName: 'shadow_color',
+			default: '#0000008c',
+			description: 'Drop shadow color, with alpha as #RRGGBBAA',
+		},
+		{
+			name: 'shadowBlur',
+			label: 'Shadow Blur',
+			type: 'number',
+			apiName: 'shadow_blur',
+			typeOptions: { minValue: 0, maxValue: 15 },
+			default: 2,
+			description: 'Drop shadow blur as a percentage of the font size',
+		},
+		{
+			name: 'shadowOffsetX',
+			label: 'Shadow Offset X',
+			type: 'number',
+			apiName: 'shadow_offset_x',
+			typeOptions: { minValue: -20, maxValue: 20 },
+			default: 5,
+			description: 'Horizontal shadow offset (negative moves left)',
+		},
+		{
+			name: 'shadowOffsetY',
+			label: 'Shadow Offset Y',
+			type: 'number',
+			apiName: 'shadow_offset_y',
+			typeOptions: { minValue: -20, maxValue: 20 },
+			default: 5,
+			description: 'Vertical shadow offset (negative moves up)',
+		},
+		{
+			name: 'accentColor',
+			label: 'Accent Color',
+			type: 'color',
+			apiName: 'accent_color',
+			default: '#148CFC',
+			description: 'Accent/highlight color used by the preset (hex)',
+		},
+		{
+			name: 'bgColor',
+			label: 'Background Color',
+			type: 'color',
+			apiName: 'bg_color',
+			default: '#000000',
+			description: 'Background box color for presets that draw one (hex)',
+		},
+		{
+			name: 'allCaps',
+			label: 'All Caps',
+			type: 'boolean',
+			apiName: 'all_caps',
+			default: false,
+			description: 'Whether to uppercase the caption text',
+		},
+	],
+	TRANSCRIBE: [
+		{
+			name: 'transcribeTask',
+			label: 'Task',
+			type: 'options',
+			apiName: 'task',
+			options: [
+				{ name: 'Transcribe (Original Language)', value: 'transcribe' },
+				{ name: 'Translate (English)', value: 'translate' },
+			],
+			default: 'transcribe',
+			description: 'Whether the transcript keeps the original language or is translated to English',
+		},
+		{
+			name: 'transcriptOutputFormat',
+			label: 'Output Format',
+			type: 'options',
+			apiName: 'output_format',
+			options: [
+				{ name: 'JSON (Word-Level Timestamps)', value: 'json' },
+				{ name: 'SRT', value: 'srt' },
+				{ name: 'VTT', value: 'vtt' },
+			],
+			default: 'json',
+			description: 'Format of the transcript file',
+		},
+	],
+	VIDEO_DENOISE: [
+		{
+			name: 'denoiseStrength',
+			label: 'Strength',
+			type: 'options',
+			apiName: 'strength',
+			options: [
+				{ name: 'Low (Light Grain)', value: 'low' },
+				{ name: 'Medium (Recommended)', value: 'medium' },
+				{ name: 'High (Heavy Noise)', value: 'high' },
+			],
+			default: 'medium',
+			description: 'AI denoising strength',
+		},
+	],
+	VIDEO_TRIM: [
+		{
+			name: 'startTime',
+			label: 'Start Time (Seconds)',
+			type: 'number',
+			apiName: 'start_time',
+			default: 0,
+			description: 'Start of the trimmed segment in seconds',
+		},
+		{
+			name: 'endTime',
+			label: 'End Time (Seconds)',
+			type: 'number',
+			apiName: 'end_time',
+			default: 10,
+			description: 'End of the trimmed segment in seconds',
+		},
+	],
+	VIDEO_COMPRESS: [
+		{
+			name: 'compressionStrength',
+			label: 'Compression Strength',
+			type: 'options',
+			apiName: 'compression_strength',
+			options: [
+				{ name: 'Low', value: 'LOW' },
+				{ name: 'Medium', value: 'MEDIUM' },
+				{ name: 'High', value: 'HIGH' },
+			],
+			default: 'MEDIUM',
+			description: 'How aggressively to compress the video',
+		},
+		{
+			name: 'targetPercentage',
+			label: 'Target Size (%)',
+			type: 'number',
+			apiName: 'target_percentage',
+			typeOptions: { minValue: 1, maxValue: 100 },
+			default: '',
+			omitIfEmpty: true,
+			description:
+				'Optional target output size as a percentage of the original file size. Leave empty to use the strength preset.',
+		},
+	],
+	VIDEO_RESIZE: [
+		{
+			name: 'outputWidth',
+			label: 'Width (Pixels)',
+			type: 'number',
+			apiName: 'output_width',
+			default: 1920,
+			description: 'Output width in pixels',
+		},
+		{
+			name: 'outputHeight',
+			label: 'Height (Pixels)',
+			type: 'number',
+			apiName: 'output_height',
+			default: 1080,
+			description: 'Output height in pixels',
+		},
+		{
+			name: 'stretchStrategy',
+			label: 'Stretch Strategy',
+			type: 'options',
+			apiName: 'stretch_strategy',
+			options: [
+				{ name: 'Fit (Letterbox)', value: 'fit' },
+				{ name: 'Fill (Crop)', value: 'fill' },
+			],
+			default: 'fit',
+			description: 'How to handle aspect ratio differences',
+		},
+		{
+			name: 'resizeBgColor',
+			label: 'Background Color',
+			type: 'color',
+			apiName: 'background_color',
+			default: '#000000',
+			description: 'Background color used when fitting (hex)',
+		},
+	],
+	VIDEO_SPEED: [
+		{
+			name: 'speed',
+			label: 'Speed',
+			type: 'number',
+			typeOptions: { minValue: 0.5, maxValue: 10 },
+			default: 2,
+			description: 'Speed multiplier (0.5 = half speed, 2 = double speed)',
+		},
+	],
+	VIDEO_FPS_CHANGE: [
+		{
+			name: 'fps',
+			label: 'Target FPS',
+			type: 'number',
+			typeOptions: { minValue: 1, maxValue: 120 },
+			default: 30,
+			description:
+				'Target frame rate. Must differ from the source; values above it use AI frame interpolation.',
+		},
+	],
+	VIDEO_CONVERT_TO_GIF: [
+		{
+			name: 'gifStartTime',
+			label: 'Start Time (Seconds)',
+			type: 'number',
+			apiName: 'start_time',
+			default: 0,
+			description: 'Start of the GIF segment in seconds',
+		},
+		{
+			name: 'gifEndTime',
+			label: 'End Time (Seconds)',
+			type: 'number',
+			apiName: 'end_time',
+			default: 5,
+			description: 'End of the GIF segment in seconds',
+		},
+		{
+			name: 'gifFps',
+			label: 'GIF FPS',
+			type: 'number',
+			apiName: 'fps',
+			typeOptions: { minValue: 5, maxValue: 30 },
+			default: 24,
+			description: 'Frames per second of the GIF',
+		},
+		{
+			name: 'gifWidth',
+			label: 'GIF Width (Pixels)',
+			type: 'number',
+			apiName: 'output_width',
+			default: 480,
+			description: 'Output GIF width in pixels',
+		},
+		{
+			name: 'gifHeight',
+			label: 'GIF Height (Pixels)',
+			type: 'number',
+			apiName: 'output_height',
+			default: 270,
+			description: 'Output GIF height in pixels',
+		},
+	],
+	VIDEO_CROP: [
+		{ name: 'x', label: 'X (Pixels)', type: 'number', typeOptions: { minValue: 0 }, default: 0, description: 'Left edge of the crop area' },
+		{ name: 'y', label: 'Y (Pixels)', type: 'number', typeOptions: { minValue: 0 }, default: 0, description: 'Top edge of the crop area' },
+		{ name: 'width', label: 'Width (Pixels)', type: 'number', typeOptions: { minValue: 10 }, default: 100, description: 'Width of the crop area' },
+		{ name: 'height', label: 'Height (Pixels)', type: 'number', typeOptions: { minValue: 10 }, default: 100, description: 'Height of the crop area' },
+	],
+	VIDEO_REVERSE: [],
+	VIDEO_LOOP: [
+		{ name: 'duration', label: 'Loop Duration (Seconds)', type: 'number', typeOptions: { minValue: 0.1 }, default: 5, description: 'Duration of the looped output in seconds' },
+	],
+	VIDEO_ROTATE: [
+		{ name: 'rotate', label: 'Rotation', type: 'number', typeOptions: { minValue: 0, maxValue: 3 }, default: 0, description: '0 = none, 1 = 90 degrees clockwise, 2 = 180 degrees, 3 = 270 degrees clockwise' },
+		{ name: 'flip_horizontal', label: 'Flip Horizontal', type: 'boolean', default: false, description: 'Mirror the video left to right' },
+		{ name: 'flip_vertical', label: 'Flip Vertical', type: 'boolean', default: false, description: 'Mirror the video top to bottom' },
+	],
+	VIDEO_EXTRACT_AUDIO: [],
+	VIDEO_FRAME_EXTRACT: [
+		{ name: 'frame_time', label: 'Frame Time (Seconds)', type: 'number', typeOptions: { minValue: 0 }, default: 0, description: 'Time of the frame to extract' },
+	],
+	VIDEO_OVERLAY_IMG: [
+		{ name: 'overlay', label: 'Overlay Image File ID', type: 'string', default: '', description: 'File ID of the image to overlay' },
+		{ name: 'x', label: 'X (Pixels)', type: 'number', default: 0, description: 'Horizontal position of the overlay' },
+		{ name: 'y', label: 'Y (Pixels)', type: 'number', default: 0, description: 'Vertical position of the overlay' },
+		{ name: 'start_time', label: 'Start Time (Seconds)', type: 'number', typeOptions: { minValue: 0, maxValue: 36000 }, default: 0, description: 'When the overlay starts showing' },
+		{ name: 'end_time', label: 'End Time (Seconds)', type: 'number', typeOptions: { minValue: 0, maxValue: 36000 }, default: 10, description: 'When the overlay stops showing' },
+	],
+	VIDEO_OVERLAY_VID: [
+		{ name: 'overlay', label: 'Overlay Video File ID', type: 'string', default: '', description: 'File ID of the video to overlay' },
+		{ name: 'x', label: 'X (Pixels)', type: 'number', default: 0, description: 'Horizontal position of the overlay' },
+		{ name: 'y', label: 'Y (Pixels)', type: 'number', default: 0, description: 'Vertical position of the overlay' },
+		{ name: 'start_time', label: 'Start Time (Seconds)', type: 'number', typeOptions: { minValue: 0, maxValue: 36000 }, default: 0, description: 'When the overlay starts playing' },
+		{ name: 'mix_audio', label: 'Mix Audio', type: 'boolean', default: true, description: 'Whether to mix the audio of both videos' },
+	],
+	VIDEO_JOIN: [
+		{
+			kind: 'collection', name: 'input_files', label: 'Input Files', apiName: 'input_data',
+			itemKey: 'file', itemLabel: 'Input File', placeholder: 'Add File',
+			description: 'Video files to join, in order',
+			values: [
+				{ name: 'input', label: 'File ID', type: 'string', default: '', description: 'File ID to append' },
+				{ name: 'duration', label: 'Duration (Seconds)', type: 'number', typeOptions: { minValue: 0.1 }, default: 5, description: 'How long this input plays' },
+			],
+		},
+		{ name: 'output_width', label: 'Output Width (Pixels)', type: 'number', default: 1920, description: 'Width of the joined output' },
+		{ name: 'output_height', label: 'Output Height (Pixels)', type: 'number', default: 1080, description: 'Height of the joined output' },
+		{ name: 'stretch_strategy', label: 'Stretch Strategy', type: 'options', options: [{ name: 'Fit (Letterbox)', value: 'fit' }, { name: 'Fill (Crop)', value: 'fill' }], default: 'fit', description: 'How to handle inputs with a different aspect ratio' },
+		{ name: 'background_color', label: 'Background Color', type: 'color', default: '#000000', description: 'Background color used when fitting' },
+		{ name: 'frame_rate', label: 'Frame Rate (FPS)', type: 'number', typeOptions: { minValue: 1, maxValue: 120 }, default: 30, description: 'Frame rate of the joined output' },
+	],
+	VIDEO_COLOR_CANVAS: [
+		{ name: 'output_width', label: 'Output Width (Pixels)', type: 'number', default: 1920, description: 'Width of the canvas' },
+		{ name: 'output_height', label: 'Output Height (Pixels)', type: 'number', default: 1080, description: 'Height of the canvas' },
+		{ name: 'color', label: 'Canvas Color', type: 'color', default: '#000000', description: 'Canvas color (hex)' },
+		{ name: 'duration', label: 'Duration (Seconds)', type: 'number', typeOptions: { minValue: 0.1 }, default: 10, description: 'Length of the generated video' },
+	],
+	TEXT_ANIMATION: [
+		{
+			kind: 'collection', name: 'text_layers', label: 'Text Layers', apiName: 'text_layers',
+			itemKey: 'layer', itemLabel: 'Text Layer', placeholder: 'Add Layer',
+			description: 'Animated text layers to render, in order',
+			values: [
+				{ name: 'text', label: 'Text', type: 'string', default: '', description: 'Text to render (up to 200 characters)' },
+				{ name: 'animation', label: 'Entrance Animation', type: 'options', options: ANIMATED_ENTRANCES, default: 'FADE_IN', description: 'How the layer enters' },
+				{ name: 'animation_out', label: 'Exit Animation', type: 'options', options: ANIMATED_EXITS, default: 'FADE_OUT', description: 'How the layer exits' },
+				{ name: 'in_speed', label: 'Entrance Speed', type: 'options', options: ANIMATION_SPEEDS, default: 'DEFAULT', description: 'How long the entrance animation plays' },
+				{ name: 'out_speed', label: 'Exit Speed', type: 'options', options: ANIMATION_SPEEDS, default: 'DEFAULT', description: 'How long the exit animation plays' },
+				{ name: 'start_seconds', label: 'Start (Seconds)', type: 'number', typeOptions: { minValue: 0 }, default: 0, description: 'When the layer appears' },
+				{ name: 'duration_seconds', label: 'Stay Duration (Seconds)', type: 'number', typeOptions: { minValue: 0.1, maxValue: 600 }, default: 3, description: 'How long the layer stays on screen' },
+				{ name: 'font', label: 'Font', type: 'options', options: ANIMATED_FONTS, default: 'ANTON', description: 'Bundled font family' },
+				{ name: 'font_weight', label: 'Font Weight', type: 'number', default: 700, description: 'Weight to render: 400, 700 or 900' },
+				{ name: 'size_percent', label: 'Size (%)', type: 'number', typeOptions: { minValue: 1, maxValue: 50 }, default: 8, description: 'Text size as a percentage of the canvas height' },
+				{ name: 'text_align', label: 'Text Align', type: 'options', options: [{ name: 'Left', value: 'LEFT' }, { name: 'Center', value: 'CENTER' }, { name: 'Right', value: 'RIGHT' }], default: 'CENTER', description: 'Alignment of multi-line text' },
+				{ name: 'text_color', label: 'Text Color', type: 'color', default: '#ffffff', description: 'Text fill color' },
+				{ name: 'outline_color', label: 'Outline Color', type: 'string', default: '', placeholder: '#111827', omitIfEmpty: true, description: 'Optional outline color. Leave empty for no outline.' },
+				{ name: 'outline_width', label: 'Outline Width', type: 'number', typeOptions: { minValue: 0, maxValue: 25 }, default: 7, description: 'Outline width as a percentage of the font size' },
+				{ name: 'shadow_color', label: 'Shadow Color', type: 'string', default: '#0000008c', description: 'Shadow color, alpha as #RRGGBBAA' },
+				{ name: 'shadow_blur', label: 'Shadow Blur', type: 'number', typeOptions: { minValue: 0, maxValue: 15 }, default: 0, description: 'Shadow blur as a percentage of the font size' },
+				{ name: 'shadow_offset_x', label: 'Shadow Offset X', type: 'number', typeOptions: { minValue: -20, maxValue: 20 }, default: 5, description: 'Horizontal shadow offset' },
+				{ name: 'shadow_offset_y', label: 'Shadow Offset Y', type: 'number', typeOptions: { minValue: -20, maxValue: 20 }, default: 5, description: 'Vertical shadow offset' },
+				{ name: 'background_color', label: 'Background Color', type: 'string', default: '', placeholder: '#111827', omitIfEmpty: true, description: 'Optional background strip color. Leave empty for none.' },
+				{ name: 'background_radius', label: 'Background Radius', type: 'number', typeOptions: { minValue: 0, maxValue: 50 }, default: 14, description: 'Corner radius as a percentage of the font size' },
+				{ name: 'background_padding', label: 'Background Padding', type: 'number', typeOptions: { minValue: 0, maxValue: 50 }, default: 19, description: 'Padding as a percentage of the font size' },
+				{ name: 'x_percent', label: 'X Position (%)', type: 'number', typeOptions: { minValue: -50, maxValue: 150 }, default: 50, description: 'Layer center X as a percentage of the width' },
+				{ name: 'y_percent', label: 'Y Position (%)', type: 'number', typeOptions: { minValue: -50, maxValue: 150 }, default: 50, description: 'Layer center Y as a percentage of the height' },
+				{ name: 'rotation', label: 'Rotation (Degrees)', type: 'number', typeOptions: { minValue: -15, maxValue: 15 }, default: 0, description: 'Tilt of the layer' },
+				{ name: 'all_caps', label: 'All Caps', type: 'boolean', default: false, description: 'Render the text in uppercase' },
+			],
+		},
+	],
+	IMAGE_RESIZE: [
+		{ name: 'output_width', label: 'Width (Pixels)', type: 'number', default: 800, description: 'Output width in pixels' },
+		{ name: 'output_height', label: 'Height (Pixels)', type: 'number', default: 500, description: 'Output height in pixels' },
+		{ name: 'stretch_strategy', label: 'Stretch Strategy', type: 'options', options: [{ name: 'Fit (Letterbox)', value: 'fit' }, { name: 'Fill (Crop)', value: 'fill' }], default: 'fit', description: 'How to handle aspect ratio differences' },
+		{ name: 'background_color', label: 'Background Color', type: 'color', default: '#000000', description: 'Background used when fitting' },
+	],
+	IMAGE_CROP: [
+		{ name: 'x', label: 'X (Pixels)', type: 'number', typeOptions: { minValue: 0 }, default: 0, description: 'Left edge of the crop area' },
+		{ name: 'y', label: 'Y (Pixels)', type: 'number', typeOptions: { minValue: 0 }, default: 0, description: 'Top edge of the crop area' },
+		{ name: 'width', label: 'Width (Pixels)', type: 'number', typeOptions: { minValue: 10 }, default: 100, description: 'Width of the crop area' },
+		{ name: 'height', label: 'Height (Pixels)', type: 'number', typeOptions: { minValue: 10 }, default: 100, description: 'Height of the crop area' },
+	],
+	IMAGE_ROTATE: [
+		{ name: 'rotate', label: 'Rotation', type: 'number', typeOptions: { minValue: 0, maxValue: 3 }, default: 0, description: '0 = none, 1 = 90 degrees clockwise, 2 = 180 degrees, 3 = 270 degrees clockwise' },
+		{ name: 'flip_horizontal', label: 'Flip Horizontal', type: 'boolean', default: false, description: 'Mirror the image left to right' },
+		{ name: 'flip_vertical', label: 'Flip Vertical', type: 'boolean', default: false, description: 'Mirror the image top to bottom' },
+	],
+	IMAGE_COMPRESS: [
+		{ name: 'compression_strength', label: 'Compression Strength', type: 'options', options: [{ name: 'Low', value: 'LOW' }, { name: 'Medium', value: 'MEDIUM' }, { name: 'High', value: 'HIGH' }], default: 'MEDIUM', description: 'How aggressively to compress the image' },
+		{ name: 'target_percentage', label: 'Target Size (%)', type: 'number', typeOptions: { minValue: 1, maxValue: 100 }, default: '', omitIfEmpty: true, description: 'Optional target size as a percentage of the original' },
+	],
+	IMAGE_TRANSPARENCY: [
+		{ name: 'transparency_percentage', label: 'Transparency (%)', type: 'number', typeOptions: { minValue: 1, maxValue: 100 }, default: 50, description: 'Target transparency percentage' },
+	],
+	IMAGE_OVERLAY_IMG: [
+		{ name: 'overlay', label: 'Overlay Image File ID', type: 'string', default: '', description: 'File ID of the image to overlay' },
+		{ name: 'x', label: 'X (Pixels)', type: 'number', default: 0, description: 'Horizontal position of the overlay' },
+		{ name: 'y', label: 'Y (Pixels)', type: 'number', default: 0, description: 'Vertical position of the overlay' },
+	],
+	IMAGE_COLOR_CANVAS: [
+		{ name: 'output_width', label: 'Output Width (Pixels)', type: 'number', default: 1920, description: 'Width of the canvas' },
+		{ name: 'output_height', label: 'Output Height (Pixels)', type: 'number', default: 1080, description: 'Height of the canvas' },
+		{ name: 'color', label: 'Canvas Color', type: 'color', default: '#000000', description: 'Canvas color (hex)' },
+	],
+	IMAGE_REMOVE_BACKGROUND: [
+		{ name: 'mode', label: 'Mode', type: 'options', options: [{ name: 'Default (Fast)', value: 'DEFAULT' }, { name: 'High (Better Edges)', value: 'HIGH' }, { name: 'Ultra (Treated as High)', value: 'ULTRA' }], default: 'DEFAULT', description: 'Processing mode' },
+		{ name: 'edge', label: 'Edge', type: 'options', options: [{ name: 'Smooth', value: 'smooth' }, { name: 'Crisp', value: 'crisp' }], default: 'smooth', description: 'Edge smoothing preset' },
+		{ name: 'background', label: 'Background', type: 'string', default: 'transparent', description: 'transparent for alpha, or a hex color like #FF0000' },
+		{ name: 'max_size', label: 'Max Size (Pixels)', type: 'number', typeOptions: { minValue: -1, maxValue: 4096 }, default: -1, description: 'Longest edge limit: -1, 1024, 2048 or 4096' },
+	],
+	IMAGE_UPSCALE: [
+		{ name: 'output_resolution', label: 'Output Resolution', type: 'options', options: [{ name: 'Original (Enhanced)', value: 'original' }, { name: '2x', value: '2x' }, { name: '4x', value: '4x' }], default: 'original', description: 'Target resolution. 2x and 4x need a longest edge of 1920px or less.' },
+	],
+	AUDIO_TRIM: [
+		{ name: 'start_time', label: 'Start Time (Seconds)', type: 'number', typeOptions: { minValue: 0 }, default: 0, description: 'Start of the trimmed segment' },
+		{ name: 'end_time', label: 'End Time (Seconds)', type: 'number', typeOptions: { minValue: 0 }, default: 30, description: 'End of the trimmed segment' },
+	],
+	AUDIO_JOIN: [
+		{
+			kind: 'collection', name: 'audio_files', label: 'Audio Files', apiName: 'input',
+			itemKey: 'file', itemLabel: 'Audio File', placeholder: 'Add File',
+			arrayOfPrimitives: true,
+			description: 'Audio files to join, in order',
+			values: [{ name: 'fileId', label: 'File ID', type: 'string', default: '', description: 'File ID of an audio file' }],
+		},
+		{ name: 'normalize', label: 'Normalize Loudness', type: 'boolean', default: true, description: 'Apply loudness normalization to the joined audio' },
+	],
+	AUDIO_COMPRESS: [
+		{ name: 'compression_strength', label: 'Compression Strength', type: 'options', options: [{ name: 'Low', value: 'LOW' }, { name: 'Medium', value: 'MEDIUM' }, { name: 'High', value: 'HIGH' }], default: 'MEDIUM', description: 'How aggressively to compress the audio' },
+		{ name: 'target_percentage', label: 'Target Size (%)', type: 'number', typeOptions: { minValue: 1, maxValue: 100 }, default: '', omitIfEmpty: true, description: 'Optional target size as a percentage of the original' },
+	],
+	AUDIO_DENOISE: [
+		{ name: 'intensity', label: 'Intensity', type: 'number', typeOptions: { minValue: 0, maxValue: 100 }, default: 50, description: 'Noise reduction intensity: 0 is light cleanup, 100 is maximum denoising' },
+	],
+};
+
+type ShowConditions = Record<string, Array<string | number | boolean>>;
+
+/** Builds the per-tool value definitions shared by every step in the collection. */
+function buildToolFieldValues(): INodeProperties[] {
+	const values: INodeProperties[] = [];
+	for (const [tool, specs] of Object.entries(TOOL_FIELD_SPECS)) {
+		for (const spec of specs) {
+			const show: ShowConditions = { tool: [tool] };
+
+			if ('kind' in spec) {
+				values.push({
+					displayName: spec.label,
+					name: spec.name,
+					type: 'fixedCollection',
+					typeOptions: { multipleValues: true },
+					placeholder: spec.placeholder ?? 'Add Item',
+					default: { [spec.itemKey]: [{}] },
+					displayOptions: { show },
+					options: [
+						{
+							name: spec.itemKey,
+							displayName: spec.itemLabel,
+							values: spec.values.map((valueSpec) => ({
+								displayName: valueSpec.label,
+								name: valueSpec.name,
+								type: valueSpec.type,
+								...(valueSpec.type === 'options' ? { noDataExpression: true } : {}),
+								...(valueSpec.options ? { options: valueSpec.options } : {}),
+								...(valueSpec.typeOptions ? { typeOptions: valueSpec.typeOptions } : {}),
+								default: valueSpec.default,
+								...(valueSpec.description ? { description: valueSpec.description } : {}),
+								...(valueSpec.placeholder ? { placeholder: valueSpec.placeholder } : {}),
+							})),
+						},
+					],
+					...(spec.description ? { description: spec.description } : {}),
+				});
+				continue;
+			}
+
+			for (const condition of spec.conditions ?? []) {
+				show[condition.field] = condition.values;
+			}
+			values.push({
+				displayName: spec.label,
+				name: spec.name,
+				type: spec.type,
+				...(spec.type === 'options' ? { noDataExpression: true } : {}),
+				...(spec.options ? { options: spec.options } : {}),
+				...(spec.typeOptions ? { typeOptions: spec.typeOptions } : {}),
+				default: spec.default,
+				displayOptions: { show },
+				...(spec.description ? { description: spec.description } : {}),
+				...(spec.placeholder ? { placeholder: spec.placeholder } : {}),
+			});
+		}
+	}
+	return values;
+}
+
+/** Reads the ordered steps from the collection and turns them into a pipeline. */
+export function readPipelineSteps(
+	ctx: IExecuteFunctions,
+	itemIndex: number,
+	fileId: string,
+	namedInputs: Record<string, string> = {},
+): Array<{ toolId: string; properties: IDataObject }> {
+	const resolveInput = (value: string): string => {
+		const token = value.trim().toLowerCase();
+		if (token === 'input1') return namedInputs.input1 || fileId;
+
+		if (token === 'input2' || token === 'input3') {
+			const connected = namedInputs[token];
+			if (!connected) {
+				throw new NodeOperationError(
+					ctx.getNode(),
+					`Step input references ${token}, but that input connector is not connected`,
+					{ itemIndex },
+				);
+			}
+			return connected;
+		}
+
+		return value.trim();
+	};
+	const collection = ctx.getNodeParameter('steps', itemIndex, {}) as {
+		step?: Array<Record<string, unknown>>;
+	};
+	const items = Array.isArray(collection?.step) ? collection.step : [];
+	if (items.length === 0) {
+		throw new NodeOperationError(
+			ctx.getNode(),
+			'Add at least one step',
+			{ itemIndex, description: 'Use the "Add Step" button to configure the tool to run.' },
+		);
+	}
+
+	return items.map((item, index) => {
+		const toolId = String(item.tool ?? '');
+		if (!toolId) {
+			throw new NodeOperationError(ctx.getNode(), `Step ${index + 1} is missing its tool`, {
+				itemIndex,
+			});
+		}
+
+		const properties: IDataObject = {};
+		const override = String(item.inputOverride ?? '').trim();
+
+		if (index === 0) {
+			const primary = override !== '' ? resolveInput(override) : fileId;
+			if (!primary) {
+				throw new NodeOperationError(
+					ctx.getNode(),
+					'No input file for step 0',
+					{
+						itemIndex,
+						description:
+							'Connect an Upload node (or another node that outputs file_id), or set an explicit file ID on step 0 Input.',
+					},
+				);
+			}
+			properties.input = primary;
+		} else {
+			properties.input = override !== '' ? resolveInput(override) : String(index - 1);
+		}
+
+		const specs = TOOL_FIELD_SPECS[toolId] ?? [];
+		for (const spec of specs) {
+			if ('kind' in spec) {
+				const collection = item[spec.name] as
+					| Record<string, Array<Record<string, unknown>>>
+					| undefined;
+				const entries = Array.isArray(collection?.[spec.itemKey])
+					? collection![spec.itemKey]
+					: [];
+				const apiName = spec.apiName ?? spec.name;
+				if (entries.length === 0) continue;
+
+				if (spec.arrayOfPrimitives) {
+					const valueField = spec.values[0]?.name ?? 'input';
+					properties[apiName] = entries
+						.map((entry) => String(entry[valueField] ?? '').trim())
+						.filter((value) => value !== '');
+					continue;
+				}
+
+				properties[apiName] = entries.map((entry) => {
+					const mapped: IDataObject = {};
+					for (const valueSpec of spec.values) {
+						const rawValue = entry[valueSpec.name];
+						const value = rawValue === undefined ? valueSpec.default ?? '' : rawValue;
+						if (
+							valueSpec.omitIfEmpty &&
+							(value === '' || value === undefined || value === null)
+						) {
+							continue;
+						}
+						mapped[valueSpec.apiName ?? valueSpec.name] = value as IDataObject[string];
+					}
+					return mapped;
+				});
+				continue;
+			}
+
+			if (spec.conditions) {
+				const conditionsMet = spec.conditions.every((condition) => {
+					const dependency = specs.find(
+						(candidate) => !('kind' in candidate) && candidate.name === condition.field,
+					) as ToolFieldSpec | undefined;
+					const value = item[condition.field] ?? dependency?.default ?? '';
+					return condition.values.includes(value as never);
+				});
+				if (!conditionsMet) continue;
+			}
+
+			const value = item[spec.name] ?? spec.default ?? '';
+			if (spec.omitIfEmpty && (value === '' || value === undefined || value === null)) continue;
+			properties[spec.apiName ?? spec.name] = value as IDataObject[string];
+		}
+
+		return { toolId, properties };
+	});
+}
+
 export class Editkits implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'EditKits',
 		name: 'editkits',
 		icon: { light: 'file:editkits.svg', dark: 'file:editkits.dark.svg' },
 		group: ['output'],
-		version: [1],
+		version: [1, 2, 3, 4, 5, 6],
 		subtitle: '={{$parameter["resource"] + ": " + $parameter["operation"]}}',
 		description:
 			'Upload media, process it with AI tools (captions, denoise, transcribe, trim, resize and more) and fetch the results',
 		defaults: { name: 'EditKits' },
 		usableAsTool: true,
-		inputs: [NodeConnectionTypes.Main],
+		inputs: [
+			NodeConnectionTypes.Main,
+			NodeConnectionTypes.Main,
+			NodeConnectionTypes.Main,
+		],
 		outputs: [NodeConnectionTypes.Main],
 		credentials: CREDENTIALS,
 		properties: [
@@ -174,14 +1106,23 @@ export class Editkits implements INodeType {
 				description: 'Name of the binary property that contains the file to upload',
 			},
 			{
-				displayName: 'File Name',
-				name: 'fileName',
-				type: 'string',
-				default: '',
-				placeholder: 'video.mp4',
+				displayName: 'Additional Fields',
+				name: 'additionalFields',
+				type: 'collection',
+				placeholder: 'Add Field',
+				default: {},
 				displayOptions: { show: { resource: ['file'], operation: ['upload'] } },
-				description:
-					'File name with extension. Leave empty to use the binary property file name (or upload.bin).',
+				options: [
+					{
+						displayName: 'File Name Override',
+						name: 'fileName',
+						type: 'string',
+						default: '',
+						placeholder: 'video.mp4',
+						description:
+							'Optional. The file type is detected from the content and MIME type; set this only to force a specific name or extension.',
+					},
+				],
 			},
 			{
 				displayName: 'File ID',
@@ -204,7 +1145,7 @@ export class Editkits implements INodeType {
 						name: 'Create',
 						value: 'create',
 						action: 'Create a processing job',
-						description: 'Run a single tool (captions, denoise, transcribe, trim, ...) on a file',
+						description: 'Run one tool, or a pipeline of several tools, on a file',
 					},
 					{
 						name: 'Get Status',
@@ -215,39 +1156,12 @@ export class Editkits implements INodeType {
 					{
 						name: 'Wait for Completion',
 						value: 'wait',
-						action: 'Wait until a job finishes',
-						description: 'Poll the job until it completes, fails or times out',
+						action: 'Wait until a job and its output files are ready',
+						description:
+							'Poll every 3 seconds for up to 1 hour, wait up to 5 minutes for the output files to commit, and return the output URLs',
 					},
 				],
 				default: 'create',
-			},
-			{
-				displayName: 'Tool',
-				name: 'tool',
-				type: 'options',
-				noDataExpression: true,
-				required: true,
-				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
-				options: TOOLS,
-				default: 'VIDEO_CAPTION',
-				description: 'The EditKits tool to run on the input file',
-			},
-			{
-				displayName:
-					'Dedicated fields are available for the most common tools. Any tool can also be configured through "Parameters (JSON)".',
-				name: 'toolNotice',
-				type: 'notice',
-				default: '',
-				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
-			},
-			{
-				displayName: 'Input File ID',
-				name: 'fileId',
-				type: 'string',
-				default: '={{ $json.file_id }}',
-				required: true,
-				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
-				description: 'The ID of the uploaded file to process',
 			},
 			{
 				displayName: 'Output Quality',
@@ -268,483 +1182,28 @@ export class Editkits implements INodeType {
 				description: 'Optional label shown in the EditKits dashboard for this job',
 			},
 			{
-				displayName: 'Pipeline Mode',
-				name: 'pipelineMode',
-				type: 'options',
-				noDataExpression: true,
-				options: [
-					{
-						name: 'Single Tool',
-						value: 'single',
-						description: 'Run one tool on the file',
-					},
-					{
-						name: 'Multiple Tools (Pipeline)',
-						value: 'multiple',
-						description: 'Chain several tools in one job, each step feeding the next',
-					},
-				],
-				default: 'single',
-				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
-				description: 'Whether to run a single tool or chain multiple tools in one job',
-			},
-			// ---- tool: VIDEO_CAPTION ----
-			{
-				displayName: 'Autogenerate Captions',
-				name: 'autogenerate',
-				type: 'boolean',
-				default: true,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description:
-					'Whether to generate captions from the audio with speech-to-text. Turn off to use your own captions file.',
-			},
-			{
-				displayName: 'Task',
-				name: 'captionTask',
-				type: 'options',
-				options: [
-					{ name: 'Transcribe (Original Language)', value: 'transcribe' },
-					{ name: 'Translate (English Captions)', value: 'translate' },
-				],
-				default: 'transcribe',
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CAPTION'],
-						autogenerate: [true],
-					},
-				},
-				description: 'Whether the generated captions keep the original language or are translated to English',
-			},
-			{
-				displayName: 'Captions File ID',
-				name: 'captionsFileId',
-				type: 'string',
-				default: '',
-				required: true,
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CAPTION'],
-						autogenerate: [false],
-					},
-				},
-				description:
-					'ID of an uploaded captions file (word-level JSON, or cue-level VTT/SRT) to burn in instead of transcribing',
-			},
-			{
-				displayName: 'Preset',
-				name: 'preset',
-				type: 'options',
-				options: CAPTION_PRESETS,
-				default: 'FOCUS_POP_HIGHLIGHT',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Caption animation preset',
-			},
-			{
-				displayName: 'Font',
-				name: 'fontFamily',
-				type: 'options',
-				options: CAPTION_FONTS,
-				default: 'BEBAS_NEUE',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Bundled caption font family',
-			},
-			{
-				displayName: 'Font Size (%)',
-				name: 'fontSizePercent',
-				type: 'number',
-				typeOptions: { minValue: 1, maxValue: 15 },
-				default: 10,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Caption font size as a percentage of the video height (1 to 15)',
-			},
-			{
-				displayName: 'Caption Width',
-				name: 'captionWidth',
-				type: 'options',
-				options: [
-					{ name: 'Narrow (30%)', value: 'NARROW' },
-					{ name: 'Normal (60%)', value: 'NORMAL' },
-					{ name: 'Wide (90%)', value: 'WIDE' },
-				],
-				default: 'NORMAL',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Maximum caption width as a percentage of the video width',
-			},
-			{
-				displayName: 'Vertical Position (%)',
-				name: 'captionPosition',
-				type: 'number',
-				typeOptions: { minValue: 0, maxValue: 100 },
-				default: 90,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Vertical position from the top of the video (0 = top, 100 = bottom)',
-			},
-			{
-				displayName: 'Text Color',
-				name: 'textColor',
-				type: 'color',
-				default: '#FFFFFF',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Caption text color (hex)',
-			},
-			{
-				displayName: 'Outline',
-				name: 'outlineEnabled',
-				type: 'boolean',
-				default: true,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Whether to draw an outline around the letters for readability',
-			},
-			{
-				displayName: 'Outline Color',
-				name: 'outlineColor',
-				type: 'color',
-				default: '#000000',
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CAPTION'],
-						outlineEnabled: [true],
-					},
-				},
-				description: 'Caption outline color (hex)',
-			},
-			{
-				displayName: 'Outline Width',
-				name: 'outlineWidth',
-				type: 'number',
-				typeOptions: { minValue: 0, maxValue: 25 },
-				default: 11,
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CAPTION'],
-						outlineEnabled: [true],
-					},
-				},
-				description: 'Outline width as a percentage of the font size',
-			},
-			{
-				displayName: 'Accent Color',
-				name: 'accentColor',
-				type: 'color',
-				default: '#148CFC',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Accent/highlight color used by the preset (hex)',
-			},
-			{
-				displayName: 'Background Color',
-				name: 'bgColor',
-				type: 'color',
-				default: '#000000',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Background box color for presets that draw one (hex)',
-			},
-			{
-				displayName: 'All Caps',
-				name: 'allCaps',
-				type: 'boolean',
-				default: false,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
-				},
-				description: 'Whether to uppercase the caption text',
-			},
-			// ---- tool: TRANSCRIBE ----
-			{
-				displayName: 'Task',
-				name: 'transcribeTask',
-				type: 'options',
-				options: [
-					{ name: 'Transcribe (Original Language)', value: 'transcribe' },
-					{ name: 'Translate (English)', value: 'translate' },
-				],
-				default: 'transcribe',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['TRANSCRIBE'] },
-				},
-				description: 'Whether the transcript keeps the original language or is translated to English',
-			},
-			{
-				displayName: 'Output Format',
-				name: 'transcriptOutputFormat',
-				type: 'options',
-				options: [
-					{ name: 'JSON (Word-Level Timestamps)', value: 'json' },
-					{ name: 'SRT', value: 'srt' },
-					{ name: 'VTT', value: 'vtt' },
-				],
-				default: 'json',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['TRANSCRIBE'] },
-				},
-				description: 'Format of the transcript file',
-			},
-			// ---- tool: VIDEO_DENOISE ----
-			{
-				displayName: 'Strength',
-				name: 'denoiseStrength',
-				type: 'options',
-				options: [
-					{ name: 'Low (Light Grain)', value: 'low' },
-					{ name: 'Medium (Recommended)', value: 'medium' },
-					{ name: 'High (Heavy Noise)', value: 'high' },
-				],
-				default: 'medium',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_DENOISE'] },
-				},
-				description: 'AI denoising strength',
-			},
-			// ---- tool: VIDEO_TRIM ----
-			{
-				displayName: 'Start Time (Seconds)',
-				name: 'startTime',
-				type: 'number',
-				default: 0,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_TRIM'] },
-				},
-				description: 'Start of the trimmed segment in seconds',
-			},
-			{
-				displayName: 'End Time (Seconds)',
-				name: 'endTime',
-				type: 'number',
-				default: 10,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_TRIM'] },
-				},
-				description: 'End of the trimmed segment in seconds',
-			},
-			// ---- tool: VIDEO_COMPRESS ----
-			{
-				displayName: 'Compression Strength',
-				name: 'compressionStrength',
-				type: 'options',
-				options: [
-					{ name: 'Low', value: 'LOW' },
-					{ name: 'Medium', value: 'MEDIUM' },
-					{ name: 'High', value: 'HIGH' },
-				],
-				default: 'MEDIUM',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_COMPRESS'] },
-				},
-				description: 'How aggressively to compress the video',
-			},
-			{
-				displayName: 'Target Size (%)',
-				name: 'targetPercentage',
-				type: 'number',
-				typeOptions: { minValue: 1, maxValue: 100 },
-				default: '',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_COMPRESS'] },
-				},
-				description:
-					'Optional target output size as a percentage of the original file size. Leave empty to use the strength preset.',
-			},
-			// ---- tool: VIDEO_RESIZE ----
-			{
-				displayName: 'Width (Pixels)',
-				name: 'outputWidth',
-				type: 'number',
-				default: 1920,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_RESIZE'] },
-				},
-				description: 'Output width in pixels',
-			},
-			{
-				displayName: 'Height (Pixels)',
-				name: 'outputHeight',
-				type: 'number',
-				default: 1080,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_RESIZE'] },
-				},
-				description: 'Output height in pixels',
-			},
-			{
-				displayName: 'Stretch Strategy',
-				name: 'stretchStrategy',
-				type: 'options',
-				options: [
-					{ name: 'Fit (Letterbox)', value: 'fit' },
-					{ name: 'Fill (Crop)', value: 'fill' },
-				],
-				default: 'fit',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_RESIZE'] },
-				},
-				description: 'How to handle aspect ratio differences',
-			},
-			{
-				displayName: 'Background Color',
-				name: 'resizeBgColor',
-				type: 'color',
-				default: '#000000',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_RESIZE'] },
-				},
-				description: 'Background color used when fitting (hex)',
-			},
-			// ---- tool: VIDEO_SPEED ----
-			{
-				displayName: 'Speed',
-				name: 'speed',
-				type: 'number',
-				typeOptions: { minValue: 0.5, maxValue: 10 },
-				default: 2,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_SPEED'] },
-				},
-				description: 'Speed multiplier (0.5 = half speed, 2 = double speed)',
-			},
-			// ---- tool: VIDEO_FPS_CHANGE ----
-			{
-				displayName: 'Target FPS',
-				name: 'fps',
-				type: 'number',
-				typeOptions: { minValue: 1, maxValue: 120 },
-				default: 30,
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_FPS_CHANGE'] },
-				},
-				description:
-					'Target frame rate. Must differ from the source; values above it use AI frame interpolation.',
-			},
-			// ---- tool: VIDEO_CONVERT_TO_GIF ----
-			{
-				displayName: 'Start Time (Seconds)',
-				name: 'gifStartTime',
-				type: 'number',
-				default: 0,
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CONVERT_TO_GIF'],
-					},
-				},
-				description: 'Start of the GIF segment in seconds',
-			},
-			{
-				displayName: 'End Time (Seconds)',
-				name: 'gifEndTime',
-				type: 'number',
-				default: 5,
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CONVERT_TO_GIF'],
-					},
-				},
-				description: 'End of the GIF segment in seconds',
-			},
-			{
-				displayName: 'GIF FPS',
-				name: 'gifFps',
-				type: 'number',
-				typeOptions: { minValue: 5, maxValue: 30 },
-				default: 24,
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CONVERT_TO_GIF'],
-					},
-				},
-				description: 'Frames per second of the GIF',
-			},
-			{
-				displayName: 'GIF Width (Pixels)',
-				name: 'gifWidth',
-				type: 'number',
-				default: 480,
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CONVERT_TO_GIF'],
-					},
-				},
-				description: 'Output GIF width in pixels',
-			},
-			{
-				displayName: 'GIF Height (Pixels)',
-				name: 'gifHeight',
-				type: 'number',
-				default: 270,
-				displayOptions: {
-					show: {
-						resource: ['job'],
-						operation: ['create'],
-						tool: ['VIDEO_CONVERT_TO_GIF'],
-					},
-				},
-				description: 'Output GIF height in pixels',
-			},
-			// ---- any tool: raw JSON ----
-			// eslint-disable-next-line @n8n/community-nodes/open-ended-node-fields
-			{
-				displayName: 'Parameters (JSON)',
-				name: 'toolParameters',
-				type: 'json',
-				default: '{}',
-				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
-				description:
-					'Extra tool parameters as JSON, merged over the fields above. Use this for tools without dedicated fields (for example {"input": "..."} overrides are allowed).',
-			},
-			{
 				displayName:
-					'The fields above configure the first step. Add the remaining steps below. Each step input is chained automatically from the previous step.',
-				name: 'pipelineNotice',
+					'Steps run in order. The first step is step 0, the second is step 1, and so on. Each step output is available by its 0-based index. A step input can be a file from an Upload node (the incoming file_id, any file ID, or input2/input3 from the extra connections) or the output of an earlier step by index. Leave a step Input empty to use the incoming file for step 0, or the previous step output for later steps.',
+				name: 'stepsNotice',
 				type: 'notice',
 				default: '',
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], pipelineMode: ['multiple'] },
-				},
+				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
 			},
 			{
-				displayName: 'Additional Steps',
+				displayName: 'Steps',
 				name: 'steps',
 				type: 'fixedCollection',
-				typeOptions: { multipleValues: true },
-				placeholder: 'Add Step',
-				default: {},
-				displayOptions: {
-					show: { resource: ['job'], operation: ['create'], pipelineMode: ['multiple'] },
+				typeOptions: {
+					multipleValues: true,
+					// n8n numbers collection items starting at 1 by default. This
+					// template uses the item's 0-based index instead, so the first
+					// step is shown as "Step 0".
+					fixedCollection: { itemTitle: '=Step {{ $collection.item.index }}' },
 				},
-				description: 'Steps that run after the first one, in order',
+				placeholder: 'Add Step',
+				default: { step: [{ tool: 'VIDEO_CAPTION' }] },
+				displayOptions: { show: { resource: ['job'], operation: ['create'] } },
+				description: 'Tools run in order. The first step is step 0, each step feeding the next.',
 				options: [
 					{
 						name: 'step',
@@ -757,25 +1216,19 @@ export class Editkits implements INodeType {
 								noDataExpression: true,
 								required: true,
 								options: TOOLS,
-								default: 'VIDEO_COMPRESS',
-								description: 'The EditKits tool to run in this step',
+								default: 'VIDEO_CAPTION',
+								description: 'The EditKits tool for this step',
 							},
 							{
 								displayName: 'Input (File ID or Step Index)',
 								name: 'inputOverride',
 								type: 'string',
 								default: '',
-								placeholder: 'Leave empty to use the previous step output',
+								placeholder: '{{ $json.file_id }}',
 								description:
-									'Optional. Leave empty to chain from the previous step. Use a file ID, or a 0-based step index, to take input from somewhere else.',
+									'Optional. Use a file ID, input2 or input3 for the extra connections, or the 0-based index of an earlier step. Leave empty for step 0 to use the incoming item file_id, or for later steps to use the previous step output.',
 							},
-							{
-								displayName: 'Parameters (JSON)',
-								name: 'parameters',
-								type: 'json',
-								default: '{}',
-								description: 'Tool parameters as JSON, merged over the auto-filled input',
-							},
+							...buildToolFieldValues(),
 						],
 					},
 				],
@@ -789,24 +1242,6 @@ export class Editkits implements INodeType {
 				required: true,
 				displayOptions: { show: { resource: ['job'], operation: ['getStatus', 'wait'] } },
 				description: 'The ID of the job',
-			},
-			{
-				displayName: 'Poll Interval (Seconds)',
-				name: 'pollIntervalSeconds',
-				type: 'number',
-				typeOptions: { minValue: 2, maxValue: 60 },
-				default: 10,
-				displayOptions: { show: { resource: ['job'], operation: ['wait'] } },
-				description: 'How often to check the job status',
-			},
-			{
-				displayName: 'Max Wait (Minutes)',
-				name: 'maxWaitMinutes',
-				type: 'number',
-				typeOptions: { minValue: 1, maxValue: 240 },
-				default: 15,
-				displayOptions: { show: { resource: ['job'], operation: ['wait'] } },
-				description: 'Give up if the job is still running after this many minutes',
 			},
 		],
 	};
@@ -844,10 +1279,39 @@ export class Editkits implements INodeType {
 						);
 					}
 					const buffer = await this.helpers.getBinaryDataBuffer(itemIndex, binaryPropertyName);
-					const fileName =
-						(this.getNodeParameter('fileName', itemIndex, '') as string) ||
-						binary.fileName ||
-						'upload.bin';
+
+					const additionalFields = this.getNodeParameter(
+						'additionalFields',
+						itemIndex,
+						{},
+					) as { fileName?: string };
+					const overrideName = String(additionalFields.fileName ?? '').trim();
+
+					const upstreamName = String(binary.fileName ?? '').trim();
+					const mimeType = String(binary.mimeType ?? '')
+						.toLowerCase()
+						.split(';')[0]
+						.trim();
+					const detectedExtension = sniffExtension(buffer) ?? MIME_EXTENSIONS[mimeType] ?? null;
+
+					let fileName: string;
+					if (overrideName) {
+						fileName = sanitizeFileName(overrideName);
+					} else if (detectedExtension) {
+						fileName = withExtension(upstreamName || 'upload', detectedExtension);
+					} else if (/\.[A-Za-z0-9]{1,8}$/.test(upstreamName)) {
+						fileName = sanitizeFileName(upstreamName);
+					} else {
+						throw new NodeOperationError(
+							this.getNode(),
+							'Could not determine the file type for this upload',
+							{
+								itemIndex,
+								description:
+									'The binary data has no recognisable signature, MIME type or file name. Set "File Name Override" under Additional Fields with an extension, for example clip.mp4.',
+							},
+						);
+					}
 
 					const presign = await apiRequest({
 						method: 'POST',
@@ -862,16 +1326,36 @@ export class Editkits implements INodeType {
 						);
 					}
 
-					// Upload the raw bytes to the presigned URL. The API docs say no
-					// additional headers are required, so none are sent here.
 					await uploadToPresignedUrl(this, presign.url as string, buffer);
+
+					// The upload only stores bytes. Wait for the analysis to finish so
+					// downstream operations can rely on a committed file. Polling is
+					// fixed at 3 seconds with a 5 minute commit timeout.
+					let fileStatus: IDataObject;
+					try {
+						fileStatus = await pollFileStatus(
+							async () =>
+								apiRequest({
+									method: 'GET',
+									url: '/api/v1/b/file/status',
+									qs: { file_id: presign.file_id },
+								}),
+							{ maxWaitSeconds: FILE_COMMIT_MAX_WAIT_SECONDS },
+						);
+					} catch (statusError) {
+						const statusInfo = statusError as Error & { fileStatus?: string };
+						throw new NodeOperationError(this.getNode(), statusInfo.message, {
+							itemIndex,
+							description: `File ${presign.file_id} finished with status ${statusInfo.fileStatus ?? 'unknown'}.`,
+						});
+					}
 
 					returnData.push({
 						json: {
+							...fileStatus,
 							file_id: presign.file_id,
-							file_name: fileName,
+							status: String(fileStatus.status ?? 'COMMITTED').toUpperCase(),
 							content_length: buffer.length,
-							expires_at: presign.expires_at,
 						},
 						pairedItem: { item: itemIndex },
 					});
@@ -893,287 +1377,37 @@ export class Editkits implements INodeType {
 				}
 
 				if (resource === 'job' && operation === 'create') {
-					const tool = this.getNodeParameter('tool', itemIndex) as string;
-					const fileId = this.getNodeParameter('fileId', itemIndex) as string;
+					const primaryFileId = String(
+						(items[itemIndex]?.json as IDataObject | undefined)?.file_id ?? '',
+					).trim();
 					const outputQuality = this.getNodeParameter('outputQuality', itemIndex) as string;
 					const jobName = this.getNodeParameter('jobName', itemIndex, '') as string;
-
-					const toolProperties: IDataObject = { input: fileId };
-
-					switch (tool) {
-						case 'VIDEO_CAPTION': {
-							const autogenerate = this.getNodeParameter(
-								'autogenerate',
-								itemIndex,
-								true,
-							) as boolean;
-							const captionsFileId = this.getNodeParameter(
-								'captionsFileId',
-								itemIndex,
-								'',
-							) as string;
-							toolProperties.autogenerate = autogenerate;
-							if (autogenerate) {
-								toolProperties.task = this.getNodeParameter(
-									'captionTask',
-									itemIndex,
-									'transcribe',
-								);
-							} else if (captionsFileId) {
-								toolProperties.captions_file = captionsFileId;
-							}
-							const outlineEnabled = this.getNodeParameter(
-								'outlineEnabled',
-								itemIndex,
-								true,
-							) as boolean;
-							Object.assign(toolProperties, {
-								preset: this.getNodeParameter('preset', itemIndex),
-								font_family: this.getNodeParameter('fontFamily', itemIndex),
-								font_size_percent: this.getNodeParameter(
-									'fontSizePercent',
-									itemIndex,
-									10,
-								),
-								width: this.getNodeParameter('captionWidth', itemIndex, 'NORMAL'),
-								position: this.getNodeParameter('captionPosition', itemIndex, 90),
-								text_color: this.getNodeParameter('textColor', itemIndex, '#FFFFFF'),
-								outline_enabled: outlineEnabled,
-								accent_color: this.getNodeParameter(
-									'accentColor',
-									itemIndex,
-									'#148CFC',
-								),
-								bg_color: this.getNodeParameter('bgColor', itemIndex, '#000000'),
-								all_caps: this.getNodeParameter('allCaps', itemIndex, false),
-							});
-							if (outlineEnabled) {
-								toolProperties.outline_color = this.getNodeParameter(
-									'outlineColor',
-									itemIndex,
-									'#000000',
-								);
-								toolProperties.outline_width = this.getNodeParameter(
-									'outlineWidth',
-									itemIndex,
-									11,
-								);
-							}
-							break;
-						}
-						case 'TRANSCRIBE': {
-							toolProperties.task = this.getNodeParameter(
-								'transcribeTask',
-								itemIndex,
-								'transcribe',
-							);
-							toolProperties.output_format = this.getNodeParameter(
-								'transcriptOutputFormat',
-								itemIndex,
-								'json',
-							);
-							break;
-						}
-						case 'VIDEO_DENOISE': {
-							toolProperties.strength = this.getNodeParameter(
-								'denoiseStrength',
-								itemIndex,
-								'medium',
-							);
-							break;
-						}
-						case 'VIDEO_TRIM': {
-							toolProperties.start_time = this.getNodeParameter(
-								'startTime',
-								itemIndex,
-								0,
-							);
-							toolProperties.end_time = this.getNodeParameter('endTime', itemIndex, 10);
-							break;
-						}
-						case 'VIDEO_COMPRESS': {
-							toolProperties.compression_strength = this.getNodeParameter(
-								'compressionStrength',
-								itemIndex,
-								'MEDIUM',
-							);
-							const targetPercentage = this.getNodeParameter(
-								'targetPercentage',
-								itemIndex,
-								'',
-							);
-							if (targetPercentage !== '' && targetPercentage !== undefined) {
-								toolProperties.target_percentage = targetPercentage;
-							}
-							break;
-						}
-						case 'VIDEO_RESIZE': {
-							toolProperties.output_width = this.getNodeParameter(
-								'outputWidth',
-								itemIndex,
-								1920,
-							);
-							toolProperties.output_height = this.getNodeParameter(
-								'outputHeight',
-								itemIndex,
-								1080,
-							);
-							toolProperties.stretch_strategy = this.getNodeParameter(
-								'stretchStrategy',
-								itemIndex,
-								'fit',
-							);
-							toolProperties.background_color = this.getNodeParameter(
-								'resizeBgColor',
-								itemIndex,
-								'#000000',
-							);
-							break;
-						}
-						case 'VIDEO_SPEED': {
-							toolProperties.speed = this.getNodeParameter('speed', itemIndex, 2);
-							break;
-						}
-						case 'VIDEO_FPS_CHANGE': {
-							toolProperties.fps = this.getNodeParameter('fps', itemIndex, 30);
-							break;
-						}
-						case 'VIDEO_CONVERT_TO_GIF': {
-							toolProperties.start_time = this.getNodeParameter(
-								'gifStartTime',
-								itemIndex,
-								0,
-							);
-							toolProperties.end_time = this.getNodeParameter(
-								'gifEndTime',
-								itemIndex,
-								5,
-							);
-							toolProperties.fps = this.getNodeParameter('gifFps', itemIndex, 24);
-							toolProperties.output_width = this.getNodeParameter(
-								'gifWidth',
-								itemIndex,
-								480,
-							);
-							toolProperties.output_height = this.getNodeParameter(
-								'gifHeight',
-								itemIndex,
-								270,
-							);
-							break;
-						}
-						default:
-							// Tools without dedicated fields are configured through
-							// "Parameters (JSON)" below.
-							break;
-					}
-
-					const rawParameters = (this.getNodeParameter(
-						'toolParameters',
-						itemIndex,
-						'',
-					) as string) ?? '';
-					if (typeof rawParameters === 'string' && rawParameters.trim() !== '') {
-						let parsed: unknown;
+					// Extra connected inputs are optional file sources. Each connector can
+					// carry items from a separate Upload node; use the first item's file.
+					const namedInputs: Record<string, string> = { input1: primaryFileId };
+					for (let inputIndex = 1; inputIndex <= 2; inputIndex++) {
 						try {
-							parsed = JSON.parse(rawParameters);
+							const inputItems = this.getInputData(inputIndex);
+							const firstFileId = inputItems?.[0]?.json?.file_id;
+							if (firstFileId) {
+								namedInputs[`input${inputIndex + 1}`] = String(firstFileId);
+							}
 						} catch {
-							throw new NodeOperationError(
-								this.getNode(),
-								'Parameters (JSON) is not valid JSON',
-								{ itemIndex },
-							);
+							// The connector is not wired: nothing to collect.
 						}
-						if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-							throw new NodeOperationError(
-								this.getNode(),
-								'Parameters (JSON) must be a JSON object',
-								{ itemIndex },
-							);
-						}
-						Object.assign(toolProperties, parsed as IDataObject);
 					}
 
-					const pipelineMode = this.getNodeParameter(
-						'pipelineMode',
+					const pipeline: IDataObject[] = readPipelineSteps(
+						this,
 						itemIndex,
-						'single',
-					) as string;
-					const pipeline: IDataObject[] = [{ tool_id: tool, properties: toolProperties }];
+						primaryFileId,
+						namedInputs,
+					).map((step) => ({ tool_id: step.toolId, properties: step.properties }));
 
-					if (pipelineMode === 'multiple') {
-						const stepsParam = this.getNodeParameter('steps', itemIndex, {}) as {
-							step?: Array<{
-								tool?: string;
-								inputOverride?: string;
-								parameters?: string;
-							}>;
-						};
-						const additionalSteps = stepsParam.step ?? [];
-						if (additionalSteps.length === 0) {
-							throw new NodeOperationError(
-								this.getNode(),
-								'Pipeline mode needs at least one additional step',
-								{
-									itemIndex,
-									description: 'Add a step below, or switch the Pipeline Mode back to Single Tool.',
-								},
-							);
-						}
-
-						let previousIndex = 0;
-						for (const [offset, step] of additionalSteps.entries()) {
-							if (!step.tool) {
-								throw new NodeOperationError(
-									this.getNode(),
-									`Step ${offset + 2} is missing its tool`,
-									{ itemIndex },
-								);
-							}
-							const stepProperties: IDataObject = {};
-							const override = (step.inputOverride ?? '').trim();
-							stepProperties.input =
-								override !== '' ? override : String(previousIndex);
-
-							const rawStepParameters = (step.parameters ?? '').trim();
-							if (rawStepParameters !== '') {
-								let parsedStep: unknown;
-								try {
-									parsedStep = JSON.parse(rawStepParameters);
-								} catch {
-									throw new NodeOperationError(
-										this.getNode(),
-										`Step ${offset + 2} Parameters (JSON) is not valid JSON`,
-										{ itemIndex },
-									);
-								}
-								if (
-									parsedStep === null ||
-									typeof parsedStep !== 'object' ||
-									Array.isArray(parsedStep)
-								) {
-									throw new NodeOperationError(
-										this.getNode(),
-										`Step ${offset + 2} Parameters (JSON) must be a JSON object`,
-										{ itemIndex },
-									);
-								}
-								Object.assign(stepProperties, parsedStep as IDataObject);
-							}
-
-							pipeline.push({ tool_id: step.tool, properties: stepProperties });
-							previousIndex = offset + 1;
-						}
-
-						// Denoise and FPS change only make sense as the only tool in a job.
-						const exclusiveTools = new Set([
-							'VIDEO_DENOISE',
-							'VIDEO_FPS_CHANGE',
-							'AUDIO_DENOISE',
-						]);
+					if (pipeline.length > 1) {
 						const exclusive = pipeline
 							.map((pipelineStep) => pipelineStep.tool_id as string)
-							.find((pipelineTool) => exclusiveTools.has(pipelineTool));
+							.find((pipelineTool) => EXCLUSIVE_TOOLS.has(pipelineTool));
 						if (exclusive) {
 							throw new NodeOperationError(
 								this.getNode(),
@@ -1209,9 +1443,10 @@ export class Editkits implements INodeType {
 					returnData.push({
 						json: {
 							job_id: job.job_id,
-							tool,
-							file_id: fileId,
+							file_id: primaryFileId,
 							steps: pipeline.length,
+							tool_indexes: pipeline.map((_, index) => index),
+							tools: pipeline.map((pipelineStep) => pipelineStep.tool_id as string),
 						},
 						pairedItem: { item: itemIndex },
 					});
@@ -1234,16 +1469,7 @@ export class Editkits implements INodeType {
 
 				if (resource === 'job' && operation === 'wait') {
 					const jobId = this.getNodeParameter('jobId', itemIndex) as string;
-					const pollIntervalSeconds = Math.max(
-						2,
-						this.getNodeParameter('pollIntervalSeconds', itemIndex, 10) as number,
-					);
-					const maxWaitMinutes = this.getNodeParameter(
-						'maxWaitMinutes',
-						itemIndex,
-						15,
-					) as number;
-					const deadline = Date.now() + maxWaitMinutes * 60_000;
+					const deadline = Date.now() + JOB_MAX_WAIT_MS;
 
 					let last: IDataObject = {};
 					let status = 'PENDING';
@@ -1256,31 +1482,99 @@ export class Editkits implements INodeType {
 						status = String(last.status ?? '');
 						if (status === 'COMPLETED') break;
 						if (status === 'FAILED') {
-							throw new NodeOperationError(
-								this.getNode(),
-								`EditKits job ${jobId} failed`,
-								{
-									itemIndex,
-									description:
-										'The job failed on the EditKits side. Check the job in the EditKits dashboard for details.',
-								},
-							);
+							throw new NodeOperationError(this.getNode(), `EditKits job ${jobId} failed`, {
+								itemIndex,
+								description:
+									'The job failed on the EditKits side. Check the job in the EditKits dashboard for details.',
+							});
 						}
 						if (Date.now() >= deadline) {
 							throw new NodeOperationError(
 								this.getNode(),
-								`EditKits job ${jobId} did not finish within ${maxWaitMinutes} minutes`,
+								`EditKits job ${jobId} did not finish within 1 hour`,
 								{
 									itemIndex,
 									description: `Last status: ${status}. The job may still complete; check it later with "Get Status".`,
 								},
 							);
 						}
-						await sleep(pollIntervalSeconds * 1000);
+						await sleep(POLL_INTERVAL_MS);
+					}
+
+					// The job is complete, but its output files are committed
+					// asynchronously. Wait for each file, then resolve a preview URL.
+					const rawOutputIds = last.output_file_ids;
+					const outputFileIds = (
+						Array.isArray(rawOutputIds)
+							? rawOutputIds
+							: typeof rawOutputIds === 'string' && rawOutputIds !== ''
+								? [rawOutputIds]
+								: []
+					)
+						.map((value) => String(value))
+						.filter((value) => value !== '');
+
+					if (outputFileIds.length === 0) {
+						throw new NodeOperationError(
+							this.getNode(),
+							`EditKits job ${jobId} completed without output files`,
+							{ itemIndex },
+						);
+					}
+
+					const outputFiles: Array<{ file_id: string; url: string; status: string }> = [];
+					for (const outputFileId of outputFileIds) {
+						let fileStatus: IDataObject;
+						try {
+							fileStatus = await pollFileStatus(
+								async () =>
+									apiRequest({
+										method: 'GET',
+										url: '/api/v1/b/file/status',
+										qs: { file_id: outputFileId },
+									}),
+								{ maxWaitSeconds: FILE_COMMIT_MAX_WAIT_SECONDS },
+							);
+						} catch (statusError) {
+							const statusInfo = statusError as Error & { fileStatus?: string };
+							throw new NodeOperationError(
+								this.getNode(),
+								`Output file ${outputFileId} was not ready after job ${jobId} completed`,
+								{
+									itemIndex,
+									description: `Last file status: ${statusInfo.fileStatus ?? 'unknown'}.`,
+								},
+							);
+						}
+
+						const preview = await apiRequest({
+							method: 'GET',
+							url: '/api/v1/b/file/preview',
+							qs: { file_id: outputFileId },
+						});
+						if (!preview.url) {
+							throw new NodeOperationError(
+								this.getNode(),
+								`EditKits did not return a preview URL for output file ${outputFileId}`,
+								{ itemIndex },
+							);
+						}
+
+						outputFiles.push({
+							file_id: outputFileId,
+							url: String(preview.url),
+							status: String(fileStatus.status ?? 'COMMITTED').toUpperCase(),
+						});
 					}
 
 					returnData.push({
-						json: { ...last, job_id: jobId },
+						json: {
+							...last,
+							job_id: jobId,
+							output_urls: outputFiles.map((file) => file.url),
+							output_url: outputFiles[0]?.url ?? '',
+							output_files: outputFiles,
+						},
 						pairedItem: { item: itemIndex },
 					});
 					continue;
@@ -1303,9 +1597,7 @@ export class Editkits implements INodeType {
 				if (httpError.httpCode || httpError.statusCode) {
 					throw new NodeApiError(this.getNode(), error as unknown as JsonObject, { itemIndex });
 				}
-				throw new NodeOperationError(this.getNode(), error as unknown as JsonObject, {
-					itemIndex,
-				});
+				throw new NodeOperationError(this.getNode(), error as unknown as JsonObject, { itemIndex });
 			}
 		}
 

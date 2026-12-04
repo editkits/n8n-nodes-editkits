@@ -56,17 +56,44 @@ export class EditkitsApi implements ICredentialType {
 	};
 
 	// A presigned upload request is the cheapest authenticated call: it returns
-	// 200 when both headers are valid and 401/403 otherwise.
+	// 200 when both headers are valid and 401/403 otherwise. The extension must
+	// be one the API accepts (the presign endpoint validates it), so this uses
+	// a small .mp4 probe rather than a .txt file.
 	test: ICredentialTestRequest = {
 		request: {
 			baseURL: '={{$credentials.baseUrl}}',
 			url: '/api/v1/b/file/upload',
 			method: 'POST',
 			body: {
-				file_name: 'n8n-credential-test.txt',
-				content_length: 1,
+				file_name: 'n8n-credential-test.mp4',
+				content_length: 1024,
 			},
 			json: true,
 		},
+		rules: [
+			{
+				type: 'responseCode',
+				properties: {
+					value: 400,
+					message:
+						'EditKits rejected the credentials (HTTP 400). Check the API ID and API Key. API access also requires a paid plan.',
+				},
+			},
+			{
+				type: 'responseCode',
+				properties: {
+					value: 401,
+					message: 'EditKits rejected the credentials (HTTP 401). Check the API ID and API Key.',
+				},
+			},
+			{
+				type: 'responseCode',
+				properties: {
+					value: 403,
+					message:
+						'EditKits denied access (HTTP 403). Check the API ID and API Key, and that API access is enabled for your plan.',
+				},
+			},
+		],
 	};
 }
