@@ -1,0 +1,57 @@
+{
+    "name": "n8n-nodes-editkits",
+    "version": "0.1.0",
+    "description": "n8n community node for EditKits: upload media, then caption, denoise, transcribe, trim, resize and process it with 30+ AI tools, and fetch the results",
+    "license": "MIT",
+    "homepage": "https://editkits.com",
+    "keywords": [
+        "n8n-community-node-package",
+        "editkits",
+        "video",
+        "captions",
+        "subtitles",
+        "denoise",
+        "transcribe",
+        "media"
+    ],
+    "author": {
+        "name": "EditKits",
+        "email": "dev@editkits.com"
+    },
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/MizakLabs/n8n-nodes-editkits.git"
+    },
+   "scripts": {
+		"build": "n8n-node build",
+		"build:watch": "tsc --watch",
+		"dev": "n8n-node dev",
+		"lint": "n8n-node lint",
+		"lint:fix": "n8n-node lint --fix",
+		"release": "n8n-node release",
+		"prepublishOnly": "n8n-node prerelease"
+	},
+    "files": [
+        "dist"
+    ],
+    "n8n": {
+        "n8nNodesApiVersion": 1,
+        "strict": true,
+        "credentials": [
+            "dist/credentials/EditkitsApi.credentials.js"
+        ],
+        "nodes": [
+            "dist/nodes/Editkits/Editkits.node.js"
+        ]
+    },
+    "devDependencies": {
+        "@n8n/node-cli": "*",
+        "eslint": "9.32.0",
+        "prettier": "3.6.2",
+        "release-it": "^21.1.0",
+        "typescript": "5.9.2"
+    },
+    "peerDependencies": {
+        "n8n-workflow": "*"
+    }
+}
