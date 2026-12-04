@@ -1,7 +1,7 @@
 dist
 node_modules
 
-# local env / secrets — never commit these
+# local env / secrets: never commit these
 .env
 .env.*
 *.pem

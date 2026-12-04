@@ -346,7 +346,7 @@ export class Editkits implements INodeType {
 				displayOptions: {
 					show: { resource: ['job'], operation: ['create'], tool: ['VIDEO_CAPTION'] },
 				},
-				description: 'Caption font size as a percentage of the video height (1–15)',
+				description: 'Caption font size as a percentage of the video height (1 to 15)',
 			},
 			{
 				displayName: 'Caption Width',

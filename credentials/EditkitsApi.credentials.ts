@@ -25,7 +25,7 @@ export class EditkitsApi implements ICredentialType {
 			default: '',
 			placeholder: '123e4567-e89b-12d3-a456-426614174000',
 			description:
-				'Your EditKits API ID (UUID). Find it in app.editkits.com under Account. API access requires a paid plan.',
+				'Your EditKits API ID (UUID). Find it in www.editkits.com under Account. API access requires a paid plan.',
 		},
 		{
 			displayName: 'API Key',
@@ -33,7 +33,7 @@ export class EditkitsApi implements ICredentialType {
 			type: 'string',
 			typeOptions: { password: true },
 			default: '',
-			description: 'Your EditKits API key. Find it in app.editkits.com under Account.',
+			description: 'Your EditKits API key. Find it in www.editkits.com under Account.',
 		},
 		{
 			displayName: 'Base URL',

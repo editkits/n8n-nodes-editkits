@@ -1,6 +1,6 @@
 # n8n-nodes-editkits
 
-[n8n](https://n8n.io/) community node for **EditKits** — AI media processing: upload a video, image or audio file, run one of 30+ tools (captions, denoise, transcribe, trim, resize, compress, GIF, ...), and use the result in the rest of your workflow.
+[n8n](https://n8n.io/) community node for **EditKits**: AI media processing. Upload a video, image or audio file, run one of 30+ tools (captions, denoise, transcribe, trim, resize, compress, GIF, and more), and use the result in the rest of your workflow.
 
 ## Installation
 
@@ -26,7 +26,7 @@ Create an **EditKits API** credential with:
 | **API Key** | Your API key |
 | **Base URL** | `https://api.editkits.com` (default; only change for testing) |
 
-Both values are on your EditKits account page: <https://app.editkits.com> → Account.
+Both values are on your EditKits account page under Account: <https://www.editkits.com>
 
 > **API access requires a paid EditKits plan.** Requests from free accounts are rejected.
 
@@ -34,14 +34,14 @@ Both values are on your EditKits account page: <https://app.editkits.com> → Ac
 
 ### File
 
-- **Upload** — takes the binary data of an item (video/image/audio), uploads it via a presigned URL, and returns `file_id`
-- **Get Preview URL** — returns a preview/download `url` for an uploaded or processed file
+- **Upload**: takes the binary data of an item (video/image/audio), uploads it via a presigned URL, and returns `file_id`
+- **Get Preview URL**: returns a preview/download `url` for an uploaded or processed file
 
 ### Job
 
-- **Create** — runs one tool on a file and returns `job_id`
-- **Get Status** — returns the current status (`PENDING`, `IN_PROGRESS`, `COMPLETED`, `FAILED`), progress, credits and `output_file_ids`
-- **Wait for Completion** — polls until the job completes (configurable interval + timeout), so you can chain straight into preview/download
+- **Create**: runs one tool on a file and returns `job_id`
+- **Get Status**: returns the current status (`PENDING`, `IN_PROGRESS`, `COMPLETED`, `FAILED`), progress, credits and `output_file_ids`
+- **Wait for Completion**: polls until the job completes (configurable interval + timeout), so you can chain straight into preview/download
 
 ### Tools with dedicated fields
 
@@ -57,14 +57,14 @@ Webhook / Google Drive trigger
   → EditKits: Job → Create             (VIDEO_CAPTION, your styling)
   → EditKits: Job → Wait for Completion (returns output_file_ids)
   → EditKits: File → Get Preview URL   (file_id = last output file)
-  → Slack / Drive / S3 …
+  → Slack / Drive / S3 ...
 ```
 
 ## Notes and limitations
 
 - **Single tool per job** in this version. The EditKits API also supports multi-tool pipelines; that will come as a workflow-level feature later.
 - Processing is asynchronous: use **Wait for Completion** (or the separate **Wait** node in n8n) before fetching results.
-- Jobs can take longer than n8n's default execution timeout for large files — raise the workflow timeout or split upload/processing/fetch into separate workflows for big media.
+- Jobs can take longer than n8n's default execution timeout for large files, so raise the workflow timeout or split upload, processing and fetch into separate workflows for big media.
 - Concurrency and output-quality limits depend on your EditKits plan.
 
 ## Development
