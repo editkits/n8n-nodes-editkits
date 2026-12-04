@@ -1,2 +1,16 @@
 dist
 node_modules
+
+# local env / secrets — never commit these
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+service-account*.json
+
+# local artifacts
+*.tgz
+*.log
+.DS_Store
