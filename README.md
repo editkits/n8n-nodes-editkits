@@ -78,7 +78,7 @@ npm run build
 
 ## Resources
 
-- [EditKits API documentation](https://github.com/MizakLabs/n8n-nodes-editkits#readme)
+- [EditKits API documentation](https://github.com/editkits/n8n-nodes-editkits#readme)
 - [n8n community nodes documentation](https://docs.n8n.io/integrations/community-nodes/)
 
 ## License

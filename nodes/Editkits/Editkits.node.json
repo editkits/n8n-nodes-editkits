@@ -6,12 +6,12 @@
 	"resources": {
 		"credentialDocumentation": [
 			{
-				"url": "https://github.com/MizakLabs/n8n-nodes-editkits#credentials"
+				"url": "https://github.com/editkits/n8n-nodes-editkits#credentials"
 			}
 		],
 		"primaryDocumentation": [
 			{
-				"url": "https://github.com/MizakLabs/n8n-nodes-editkits"
+				"url": "https://github.com/editkits/n8n-nodes-editkits"
 			}
 		]
 	}

@@ -15,7 +15,7 @@ export class EditkitsApi implements ICredentialType {
 		dark: 'file:editkits.credentials.dark.svg',
 	} as const;
 
-	documentationUrl = 'https://github.com/MizakLabs/n8n-nodes-editkits#credentials';
+	documentationUrl = 'https://github.com/editkits/n8n-nodes-editkits#credentials';
 
 	properties: INodeProperties[] = [
 		{
