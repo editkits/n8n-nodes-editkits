@@ -1,6 +1,6 @@
 # n8n-nodes-editkits
 
-[n8n](https://n8n.io/) community node for **EditKits**: AI media processing. Upload a video, image or audio file, run one of 30+ tools (captions, denoise, transcribe, trim, resize, compress, GIF, and more), and use the result in the rest of your workflow.
+[n8n](https://n8n.io/) community node for **EditKits**: AI media processing for video, image, audio and text. Upload a file, run one of 33 tools or a multi-step pipeline (captions, transcription, denoise, trim, crop, resize, compress, overlays, joins, background removal, upscale, animated text and more), then use the processed file URLs in the rest of your workflow.
 
 ## Installation
 

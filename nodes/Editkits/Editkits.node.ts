@@ -58,46 +58,178 @@ const CAPTION_FONTS = [
 ];
 
 const TOOLS = [
-	{ name: 'Video: Add Captions', value: 'VIDEO_CAPTION' },
-	{ name: 'Video: Transcribe', value: 'TRANSCRIBE' },
-	{ name: 'Video: Denoise', value: 'VIDEO_DENOISE' },
-	{ name: 'Video: Trim', value: 'VIDEO_TRIM' },
-	{ name: 'Video: Crop', value: 'VIDEO_CROP' },
-	{ name: 'Video: Resize', value: 'VIDEO_RESIZE' },
-	{ name: 'Video: Compress', value: 'VIDEO_COMPRESS' },
-	{ name: 'Video: Change Speed', value: 'VIDEO_SPEED' },
-	{ name: 'Video: Change FPS', value: 'VIDEO_FPS_CHANGE' },
-	{ name: 'Video: Reverse', value: 'VIDEO_REVERSE' },
-	{ name: 'Video: Loop', value: 'VIDEO_LOOP' },
-	{ name: 'Video: Rotate', value: 'VIDEO_ROTATE' },
-	{ name: 'Video: Extract Audio', value: 'VIDEO_EXTRACT_AUDIO' },
-	{ name: 'Video: Convert to GIF', value: 'VIDEO_CONVERT_TO_GIF' },
-	{ name: 'Video: Extract Frames', value: 'VIDEO_FRAME_EXTRACT' },
-	{ name: 'Video: Overlay Image', value: 'VIDEO_OVERLAY_IMG' },
-	{ name: 'Video: Overlay Video', value: 'VIDEO_OVERLAY_VID' },
-	{ name: 'Video: Join', value: 'VIDEO_JOIN' },
-	{ name: 'Video: Color Canvas', value: 'VIDEO_COLOR_CANVAS' },
-	{ name: 'Text: Animate', value: 'TEXT_ANIMATION' },
-	{ name: 'Image: Resize', value: 'IMAGE_RESIZE' },
-	{ name: 'Image: Crop', value: 'IMAGE_CROP' },
-	{ name: 'Image: Rotate', value: 'IMAGE_ROTATE' },
-	{ name: 'Image: Compress', value: 'IMAGE_COMPRESS' },
-	{ name: 'Image: Transparency', value: 'IMAGE_TRANSPARENCY' },
-	{ name: 'Image: Overlay Image', value: 'IMAGE_OVERLAY_IMG' },
-	{ name: 'Image: Color Canvas', value: 'IMAGE_COLOR_CANVAS' },
-	{ name: 'Image: Remove Background', value: 'IMAGE_REMOVE_BACKGROUND' },
-	{ name: 'Image: Upscale', value: 'IMAGE_UPSCALE' },
-	{ name: 'Audio: Trim', value: 'AUDIO_TRIM' },
-	{ name: 'Audio: Join', value: 'AUDIO_JOIN' },
-	{ name: 'Audio: Compress', value: 'AUDIO_COMPRESS' },
-	{ name: 'Audio: Denoise', value: 'AUDIO_DENOISE' },
+	{
+		name: 'Video: Add Captions',
+		value: 'VIDEO_CAPTION',
+		description: 'Add AI-generated captions to a video with presets, fonts, colors, outline, shadow and positioning',
+	},
+	{
+		name: 'Video: Transcribe',
+		value: 'TRANSCRIBE',
+		description: 'Transcribe speech to text or translate it, as JSON, SRT or VTT',
+	},
+	{
+		name: 'Video: Denoise',
+		value: 'VIDEO_DENOISE',
+		description: 'Reduce background noise and hiss in a video\'s audio track',
+	},
+	{
+		name: 'Video: Trim',
+		value: 'VIDEO_TRIM',
+		description: 'Cut a video to a start and end time',
+	},
+	{
+		name: 'Video: Crop',
+		value: 'VIDEO_CROP',
+		description: 'Crop a video to a rectangle',
+	},
+	{
+		name: 'Video: Resize',
+		value: 'VIDEO_RESIZE',
+		description: 'Resize a video to new dimensions with fit or fill',
+	},
+	{
+		name: 'Video: Compress',
+		value: 'VIDEO_COMPRESS',
+		description: 'Reduce video file size with adjustable compression',
+	},
+	{
+		name: 'Video: Change Speed',
+		value: 'VIDEO_SPEED',
+		description: 'Speed up or slow down a video',
+	},
+	{
+		name: 'Video: Change FPS',
+		value: 'VIDEO_FPS_CHANGE',
+		description: 'Change a video\'s frame rate',
+	},
+	{
+		name: 'Video: Reverse',
+		value: 'VIDEO_REVERSE',
+		description: 'Play a video backwards',
+	},
+	{
+		name: 'Video: Loop',
+		value: 'VIDEO_LOOP',
+		description: 'Repeat a video to a target duration or loop count',
+	},
+	{
+		name: 'Video: Rotate',
+		value: 'VIDEO_ROTATE',
+		description: 'Rotate or flip a video',
+	},
+	{
+		name: 'Video: Extract Audio',
+		value: 'VIDEO_EXTRACT_AUDIO',
+		description: 'Extract the audio track from a video',
+	},
+	{
+		name: 'Video: Convert to GIF',
+		value: 'VIDEO_CONVERT_TO_GIF',
+		description: 'Convert a video to an animated GIF',
+	},
+	{
+		name: 'Video: Extract Frames',
+		value: 'VIDEO_FRAME_EXTRACT',
+		description: 'Extract still frames from a video as images',
+	},
+	{
+		name: 'Video: Overlay Image',
+		value: 'VIDEO_OVERLAY_IMG',
+		description: 'Place an image over a video at a position and time range',
+	},
+	{
+		name: 'Video: Overlay Video',
+		value: 'VIDEO_OVERLAY_VID',
+		description: 'Place another video over a video, optionally mixing the audio',
+	},
+	{
+		name: 'Video: Join',
+		value: 'VIDEO_JOIN',
+		description: 'Join several video clips into one video',
+	},
+	{
+		name: 'Video: Color Canvas',
+		value: 'VIDEO_COLOR_CANVAS',
+		description: 'Create a solid color video canvas with a set duration',
+	},
+	{
+		name: 'Text: Animate',
+		value: 'TEXT_ANIMATION',
+		description: 'Render animated text layers with fonts, colors, outline, shadow and entrance or exit effects',
+	},
+	{
+		name: 'Image: Resize',
+		value: 'IMAGE_RESIZE',
+		description: 'Resize an image to new dimensions with fit or fill',
+	},
+	{
+		name: 'Image: Crop',
+		value: 'IMAGE_CROP',
+		description: 'Crop an image to a rectangle',
+	},
+	{
+		name: 'Image: Rotate',
+		value: 'IMAGE_ROTATE',
+		description: 'Rotate or flip an image',
+	},
+	{
+		name: 'Image: Compress',
+		value: 'IMAGE_COMPRESS',
+		description: 'Reduce image file size with adjustable compression',
+	},
+	{
+		name: 'Image: Transparency',
+		value: 'IMAGE_TRANSPARENCY',
+		description: 'Adjust image transparency or alpha',
+	},
+	{
+		name: 'Image: Overlay Image',
+		value: 'IMAGE_OVERLAY_IMG',
+		description: 'Place one image over another at a position',
+	},
+	{
+		name: 'Image: Color Canvas',
+		value: 'IMAGE_COLOR_CANVAS',
+		description: 'Create a solid color image canvas',
+	},
+	{
+		name: 'Image: Remove Background',
+		value: 'IMAGE_REMOVE_BACKGROUND',
+		description: 'Remove an image background with smooth or crisp edges and an optional replacement color',
+	},
+	{
+		name: 'Image: Upscale',
+		value: 'IMAGE_UPSCALE',
+		description: 'Upscale an image to 2x or 4x, or enhance it at its original resolution',
+	},
+	{
+		name: 'Audio: Trim',
+		value: 'AUDIO_TRIM',
+		description: 'Cut an audio file to a start and end time',
+	},
+	{
+		name: 'Audio: Join',
+		value: 'AUDIO_JOIN',
+		description: 'Join several audio files into one with optional loudness normalization',
+	},
+	{
+		name: 'Audio: Compress',
+		value: 'AUDIO_COMPRESS',
+		description: 'Reduce audio file size with adjustable compression',
+	},
+	{
+		name: 'Audio: Denoise',
+		value: 'AUDIO_DENOISE',
+		description: 'Reduce background noise in an audio file',
+	},
 ];
 
 const QUALITY_OPTIONS = [
-	{ name: 'Low', value: 'LOW' },
-	{ name: 'Medium', value: 'MEDIUM' },
-	{ name: 'High', value: 'HIGH' },
-	{ name: 'Best', value: 'BEST' },
+	{ name: 'Low', value: 'LOW', description: 'Smallest file and fastest processing' },
+	{ name: 'Medium', value: 'MEDIUM', description: 'Balanced file size and quality' },
+	{ name: 'High', value: 'HIGH', description: 'Better quality with a larger file' },
+	{ name: 'Best', value: 'BEST', description: 'Maximum quality with the largest file' },
 ];
 
 const CREDENTIALS = [{ name: 'editkitsApi', required: true }];
@@ -1046,12 +1178,12 @@ export class Editkits implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'EditKits',
 		name: 'editkits',
-		icon: { light: 'file:editkits.svg', dark: 'file:editkits.dark.svg' },
+		icon: { light: 'file:editkits.png', dark: 'file:editkits.png' },
 		group: ['output'],
 		version: [1, 2, 3, 4, 5, 6],
 		subtitle: '={{$parameter["resource"] + ": " + $parameter["operation"]}}',
 		description:
-			'Upload media, process it with AI tools (captions, denoise, transcribe, trim, resize and more) and fetch the results',
+			'AI media processing for video, image, audio and text. Upload a file, run one tool or a multi-step pipeline (captions, transcription, denoise, trim, crop, resize, compress, overlays, joins, background removal, upscale, animated text and more), wait for the job, and get the processed file URLs.',
 		defaults: { name: 'EditKits' },
 		usableAsTool: true,
 		inputs: [
@@ -1068,8 +1200,18 @@ export class Editkits implements INodeType {
 				type: 'options',
 				noDataExpression: true,
 				options: [
-					{ name: 'File', value: 'file' },
-					{ name: 'Job', value: 'job' },
+					{
+						name: 'File',
+						value: 'file',
+						description:
+							'Upload media to EditKits and get download or preview URLs for stored files',
+					},
+					{
+						name: 'Job',
+						value: 'job',
+						description:
+							'Create AI processing jobs, check their status, and wait for finished output files',
+					},
 				],
 				default: 'file',
 			},
@@ -1085,13 +1227,15 @@ export class Editkits implements INodeType {
 						name: 'Upload',
 						value: 'upload',
 						action: 'Upload a file from binary data',
-						description: 'Upload the binary data of an item and get a file ID',
+						description:
+							'Upload binary video, image or audio, wait until EditKits commits it, and return a file ID for later jobs',
 					},
 					{
 						name: 'Get Preview URL',
 						value: 'preview',
 						action: 'Get a preview URL for a file',
-						description: 'Get a download/preview URL for an uploaded or processed file',
+						description:
+							'Get a temporary download or preview URL for an uploaded or processed file',
 					},
 				],
 				default: 'upload',
@@ -1145,13 +1289,15 @@ export class Editkits implements INodeType {
 						name: 'Create',
 						value: 'create',
 						action: 'Create a processing job',
-						description: 'Run one tool, or a pipeline of several tools, on a file',
+						description:
+							'Run one tool or a pipeline of several tools on a file and return a job ID for status and results',
 					},
 					{
 						name: 'Get Status',
 						value: 'getStatus',
 						action: 'Get the status of a job',
-						description: 'Check the status of a job once',
+						description:
+							'Check a job once and return PENDING, IN_PROGRESS, COMPLETED or FAILED, with progress and output file IDs',
 					},
 					{
 						name: 'Wait for Completion',

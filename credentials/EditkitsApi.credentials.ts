@@ -11,8 +11,8 @@ export class EditkitsApi implements ICredentialType {
 	displayName = 'EditKits API';
 
 	icon = {
-		light: 'file:editkits.credentials.svg',
-		dark: 'file:editkits.credentials.dark.svg',
+		light: 'file:editkits.credentials.png',
+		dark: 'file:editkits.credentials.png',
 	} as const;
 
 	documentationUrl = 'https://github.com/editkits/n8n-nodes-editkits#credentials';
